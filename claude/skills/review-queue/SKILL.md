@@ -1,241 +1,145 @@
 ---
 name: review-queue
-description: Drain your GitHub code-review backlog and open a browser summary grouped by PR. Finds PRs waiting on your review, skips those that aren't your turn, runs /code-review or an optional named review skill in isolated worktrees in parallel, and shows verdicts, findings, full reports, and saved handled checkboxes. Read-only. Use when asked to review, triage, clear, or drain a PR review queue. Pair with /loop for periodic sweeps.
+description: Open an interactive dashboard of PRs requesting your review, assigned to you, or previously reviewed by you, with your authored PRs in a separate section. Fetch new PRs, run ready reviews through OpenCode, and re-review from the browser. Keeps drafts, HOLDs, and failing CI visible. Read-only on GitHub. Also supports the legacy one-shot batch report.
 ---
 
-# Review Queue
+# Interactive Review Queue
 
-Turn the user's "PRs waiting on me" list into a ranked set of verdicts, so the
-small, clean PRs can be approved and merged immediately instead of sitting in the
-backlog. Open the results in a browser, with one card per PR and an expandable
-full review. Handled checkboxes track which results the user has acted on.
+Start or reuse the local Node.js dashboard server, then give the user its URL.
+The browser can fetch PRs and run reviews without another agent conversation.
 
-**Read-only.** Never post a review, comment, approval, or label. Never push. The
-skill reports; the user acts.
+**Read-only on GitHub.** Never post reviews, comments, approvals, labels, commits,
+or pushes. The user acts on the findings.
+
+## Default workflow
+
+Run the launcher from this skill's directory:
+
+```sh
+node <skill-dir>/scripts/dashboard/cli.mjs start
+```
+
+It starts a detached localhost server, opens the dashboard, and fetches **all**
+open PRs requesting the user's review, assigned to them, or previously reviewed
+by them in `RQ_OWNER`. It also fetches their authored PRs into a separate section;
+these never enter the review queue. It queues up to **6** eligible,
+not-yet-reviewed versions from the review section. Reviews run through the existing
+OpenCode background service, at most **3** concurrently. Don't launch a second
+batch or use subagents yourself; the server owns orchestration.
+
+The default review is OpenCode's native `/review` command, at `medium` depth.
+Other explicitly selected review skills must exist in that session's OpenCode
+location. An unavailable skill fails visibly; never silently substitute another.
+The legacy `code-review` Claude plugin is **not** the dashboard default.
+
+**Relay the dashboard URL printed by the launcher.** Keep the terminal response
+short. Reviews continue after this skill finishes and update the same browser tab.
 
 ## Arguments
 
-All optional; the skill works with no arguments.
+- A number sets `--limit <N>` (default 6, maximum 100). This limits reviews, never
+  which PRs appear. Each review costs model usage; don't silently raise it.
+- `low|medium|high|max` sets `--level <level>`.
+- `--review-skill <name>` or “using <skill>” sets the OpenCode review skill.
+- A repository name sets `--repo <name>`. This filters automatic review jobs,
+  **not** either section's list of tracked PRs.
+- “Without opening” adds `--no-open`.
+- “Open dashboard,” “open the last report,” or “show saved results” adds
+  `--no-fetch`. It opens the dashboard without fetching or adding review jobs.
+  Previously accepted jobs can resume after an abrupt server exit.
+- “Fetch only” adds `--no-review`. It refreshes GitHub but starts no model work.
+- “Stop the dashboard” runs `cli.mjs stop`. “Is it running?” runs `cli.mjs status`.
+- `--batch`, a request for a static one-shot report, or explicit PR URLs: read
+  [BATCH.md](BATCH.md) and follow that legacy workflow instead.
 
-- **A number** (`/review-queue 10`) — review that many PRs this run. Default `6`.
-  Pass it as `--limit` to `fetch-queue.py`.
-- **A level** (`/review-queue high`) — review depth, one of
-  `low|medium|high|max`. Default `medium`: fewer, higher-confidence findings,
-  which is what the default `/code-review` uses for triage. Pass it as the second
-  argument to `run-batch.sh`. Other review skills ignore the level and use their
-  own defaults.
-- **A review skill** (`/review-queue deep-review` or
-  `/review-queue 3 high deep-review`) — use that skill for every PR this run.
-  Default `code-review`; selecting another skill does not change future runs.
-  Also accept `--review-skill <name>` or natural wording such as “using deep-review”.
-  Pass it to `run-batch.sh` as `--review-skill <name>` after the level and before
-  the repo/PR pairs. Skill names may include a plugin prefix, such as
-  `plugin:deep-review`, and an optional leading `/`.
-  Resolve the name against the skills available to the headless Claude runner;
-  plugin skills must be installed and enabled there. Never silently
-  substitute the default when the requested skill is unavailable.
-- **A repo name** (`/review-queue Integration-Server`) — restrict to one repo via
-  `--repo`.
-- **Browser output is the default.** “Terminal only” or “without opening” passes
-  `--no-open` to the browser renderer. At the start of the run, check whether the
-  stable latest report already exists. If it does, use `--no-open` unless the
-  user asks to open it. Check before Step 2 creates the report so the first run
-  still opens a tab. The existing tab updates automatically. Under `/loop`, open
-  the first report only; generate later reports without new tabs.
-- **“Open the last report”** — open `~/.local/share/review-queue/index.html`
-  without fetching GitHub or starting new reviews. Say it contains saved results.
-- **PR URLs** — skip Step 1 entirely and pass those PRs straight to Step 2,
-  ignoring the skip rules. Derive the repo from the URL path. For a bare PR
-  number with no repo, resolve it against the queue from Step 1; if it isn't
-  there, ask which repo rather than guessing.
+Example:
 
-## Step 1 — Build the queue
-
-Choose a unique `<out-dir>` under the shell tool's approved temporary directory.
-Check that parent with `ls` before generating files. Use this same directory in
-every step so the queue metadata and reviews stay together.
-
-```bash
-python3 <skill-dir>/scripts/fetch-queue.py --limit <N> [--repo <name>] --output <out-dir>/queue.json
+```sh
+node <skill-dir>/scripts/dashboard/cli.mjs start --limit 3 --level high --repo ExampleRepo
 ```
 
-Prints JSON with four buckets:
+## Dashboard behavior
 
-- `review` — the `N` cheapest reviewable PRs, smallest churn first
-- `deferred` — reviewable, but over this run's limit
-- `skipped` — each with a `reason` (not the user's turn, or not reviewable)
-- `errors` — PRs whose metadata could not be fetched
+- **PRs you review** combines review requests, assignments, and `reviewed-by`
+  searches, deduplicated. PRs remain visible after a GitHub review removes the
+  active review request. Your latest GitHub review status appears on the card.
+- **Your pull requests** contains your authored PRs, even if they are also assigned
+  to you. These have no review controls and never consume the review budget.
+- **Handled today** contains manual checkoffs and newly submitted GitHub reviews.
+  The first successful fetch each local day sets the baseline; later fetches
+  handle already-tracked PRs when a new approval, changes request, or commented
+  review covers the current head. Older reviews, ordinary PR comments, and AI
+  results alone do not check off the queue. New PRs start unhandled.
+- Handled PRs remain visible for today even if merged or removed from the open
+  search. Open PRs return to the review section after a new head/base commit or
+  review request. A manual uncheck is respected until another new review occurs.
+- Draft, HOLD, CI-failing, already-reviewed, conflicting, and metadata-error PRs
+  remain visible with their reasons. Missing local clones also remain visible.
+- **Fetch PRs & review ready** discovers new assignments and rechecks previously
+  blocked PRs. It queues eligible PRs without an existing attempt for that head,
+  base, skill, and depth, within the displayed budget.
+- **Fetch only** refreshes status and reconciles today's handled progress without
+  spending model usage. Already-handled PRs are not automatically reviewed.
+- **Re-review** refreshes that PR and forces another review of its latest commit.
+- **Review anyway** asks for confirmation before overriding eligibility checks.
+  It cannot override unavailable metadata, a closed PR, a missing local clone,
+  or the exclusion of your own authored PRs.
+- Jobs are deduplicated per PR. Cancel stops a queued/running job.
+- Findings retain their exact reviewed commit links. A new head **or base** marks
+  old findings outdated. A clean review is not proof that CI passes or a PR can merge.
+- Findings survive restarts; handled checks survive restarts within the same
+  local day and reset the next day. Failed paid reviews require an
+  explicit retry. A hard-killed server reconnects to recorded in-flight sessions
+  instead of starting duplicate reviews. Graceful stop cancels active work.
+- The session ID and **Copy session command** let the user inspect a review in
+  OpenCode. Worktrees are temporary and removed after completion/failure.
 
-It skips, in priority order: drafts → `[HOLD` in the title → the user already
-approved or already requested changes → merge conflicts → genuinely failing code
-CI → no local clone.
+## Privacy and installation
 
-**Do not re-derive any of this.** The script already resolved the user's login,
-CI state, and review history. Read its output and move on.
+Code and this skill live together in the public dotfiles checkout. The active
+skill directory and OpenCode slash command must be symlinks to that checkout.
+`bootstrap/symlink_configs.fish` also links the `review-queue` terminal launcher.
+Never copy generated results into the skill directory.
 
-Two things worth knowing about the output:
+Private state defaults to `~/.local/share/review-queue/dashboard/`:
 
-- `ci_gates_ignored` lists failing checks that gate on *"has a human reviewed
-  this yet"* rather than code health — Expensify's `Verify peer review / Check
-  independent approval` fails on **every** unreviewed PR. These are deliberately
-  not treated as CI failure; if they were, the whole queue would be skipped.
-  Don't report them as problems.
-- Ranking is by churn ascending, but churn is only a cost proxy, **not** a
-  difficulty proxy. A 700-line mechanical test conversion is easier to clear than
-  a 120-line refactor of initialisation order. Use churn to pick what to spend
-  reviews on; use the verdict, never the size, to decide what's mergeable.
+- `queue.sqlite` — PR metadata, review history, full reports, and handled checks.
+- `server.json` — local endpoint and dashboard authorization token.
+- `server.log` — private diagnostics.
+- `worktrees/` — temporary per-review checkouts.
 
-If `review` is empty, skip Step 2 and go to Step 3. The browser report still
-shows skipped, deferred, and failed metadata lookups.
+The server uses owner-only file permissions and refuses a state directory inside
+any Git checkout, including through symlinks. Credentials stay in GitHub CLI and
+OpenCode's existing credential stores; they never enter dotfiles or the browser.
+It binds only to `127.0.0.1`, validates Host/Origin, and authenticates mutations.
+Do not expose it publicly or use `crit share` on private PR data.
 
-## Step 2 — Run the reviews in parallel
+Requires Node.js **22.13+**, Python **3.9+**, Git, authenticated `gh`, and OpenCode
+V2. No npm install or third-party Node dependencies are needed.
 
-Pass every selected PR to the batch driver as `<repo> <number>` pairs:
+Environment: `RQ_OWNER` (default `Expensify`), `RQ_CLONE_ROOT` (default
+`~/Expensidev`), `RQ_STATE_DIR` (default above; honors `XDG_DATA_HOME`), `RQ_PORT`
+(default 43129), `RQ_JOBS` (default 3), `RQ_TIMEOUT` (seconds, default 1200),
+`RQ_OPENCODE`, `RQ_PYTHON`, and existing `RQ_CI_IGNORE`.
 
-```bash
-<skill-dir>/scripts/run-batch.sh <out-dir> medium \
-  Integration-Server 9254 \
-  Web-Expensify 55605 \
-  IS-Templates 5924
-```
-
-To use another review skill, for example:
-
-```bash
-<skill-dir>/scripts/run-batch.sh <out-dir> medium --review-skill plugin:deep-review \
-  Integration-Server 9254 \
-  Web-Expensify 55605
-```
-
-**Run this in the background if the shell tool supports it.** A single PR takes
-roughly 4 minutes and can take much longer on a big repo, so any real batch will
-blow past a short foreground timeout. With a foreground-only tool, pass an
-explicit 24-hour tool timeout (`86400000` milliseconds) and wait for completion.
-It runs 3 reviews concurrently (`RQ_JOBS` to
-change that) and prints every verdict at the end.
-
-Each PR's review is self-contained: it fetches the PR head into a per-PR ref,
-creates a detached git worktree at that commit, runs the selected review skill in a
-headless `claude -p`, classifies the report into a verdict, and removes the
-worktree. It always exits 0 and always writes a `.verdict`, so a single failure
-cannot sink the batch or silently drop a PR.
-
-The default invocation stays `/code-review <level> <PR>`. Other skills receive
-the full PR URL and read-only review instructions. Each verdict records
-`REVIEW_SKILL`. A failed review is `NEEDS_HUMAN`, including failures that emit a
-report before exiting.
-
-Why a worktree: the user's clones normally sit on unrelated feature branches with
-uncommitted work. Reviewing in place would feed the review that WIP as
-"surrounding context". The worktree gives it the PR's actual code and leaves the
-user's working tree untouched.
-
-While the batch runs, do not poll in a tight loop. Wait for the background task
-to report completion, or for the foreground command to finish. The batch writes
-the browser report automatically without opening a tab; Step 3 opens it on the
-first run or reuses the existing tab.
-
-## Step 3 — Report
-
-Run the renderer to open the per-PR browser summary:
-
-```bash
-python3 <skill-dir>/scripts/render-report.py <out-dir>
-```
-
-Use `--no-open` for terminal-only requests, refreshes in an existing tab, or
-later `/loop` iterations. The stable latest report is
-`~/.local/share/review-queue/index.html`, and each batch keeps `<out-dir>/index.html`.
-Relay the file link printed by the renderer so the user can bookmark it.
-
-The latest report checks for regenerated results every 30 seconds while visible,
-when the window gains focus, and when you return to the tab. It updates in place,
-preserving filters, handled checks, collapsed cards, and open unchanged reviews.
-Batch archives stay fixed. An older open tab needs one reload to load this behavior.
-
-The renderer reads verdicts and full `.md` reports directly from disk.
-**Do not read full reports into model context** unless the user asks about a
-specific PR. Read the small verdict files only when needed for a terminal summary.
-
-The page groups each PR's title, author, diff size, verdict, one-line summary,
-top findings, and expandable full review in one card. It also includes:
-
-- Verdict and search filters, a sidebar linking to each PR, and a hide-handled filter.
-- Handled checkboxes saved in browser storage for this batch. They don't post a
-  GitHub review. A changed verdict or full report starts unchecked.
-- A collapse toggle on each card, plus Expand all and Collapse all. A collapsed
-  card keeps its verdict, title, author, diff size, and Handled checkbox visible. Collapsed state
-  saves per batch; a changed review starts expanded, and the sidebar expands the
-  card it jumps to.
-- Skipped, deferred, and metadata-error cards with their reasons.
-- Saved review timestamps and queue-capture timestamps, clearly distinct from
-  live GitHub status. Missing or invalid verdicts become `NEEDS_HUMAN`.
-- An “Updated” time in the header: the newest queue-capture or review-saved time,
-  in local time, with how long ago that was. Re-rendering doesn't change it.
-- File links to the original full reports. Where a verdict records the reviewed
-  commit, finding locations link to that exact commit on GitHub.
-- Corrected results: `<repo>-<N>.corrected.verdict` takes precedence over the
-  original verdict for the same PR, with a visible “Corrected review” marker.
-
-**Keep the terminal response short:** the browser link, the counts below, and
-any review failures or blocking findings that need immediate attention. Put the
-full PR-by-PR breakdown in the browser unless the user asks for terminal details.
-
-End with a one-line summary, including metadata errors when present:
-
-```
-<T> awaiting review · <R> reviewed · <A> ready to merge · <N> need changes · <S> skipped · <D> deferred
-```
-
-## Notes
-
-- **Read-only, always.** Even when a verdict is `READY_TO_MERGE`, do not approve
-  it. Report it and let the user click.
-- **Trust the verdict, report the uncertainty.** If a verdict is `NEEDS_HUMAN`
-  because the review failed, say that plainly rather than dressing it up as a
-  finding.
-- A `READY_TO_MERGE` verdict means *the review found nothing blocking* — not that
-  the PR is correct. Don't oversell it.
-- **Cost.** Each PR costs two headless `claude` sessions (a full review plus a
-  cheap classifier). Reviewing 6 PRs is a real spend; don't quietly raise the
-  limit, and don't re-review PRs already covered earlier in the conversation.
-- **Saved results only.** Rendering or reopening a batch does not fetch GitHub
-  or run another review. For explicit PR URLs, `targets.txt` and verdicts are
-  sufficient; absent queue metadata, cards use repository/PR identifiers.
-- **Local output.** Generated HTML, its sibling `.refresh.js`, and `queue.json`
-  contain private review data. Keep them outside the public dotfiles repo. The checked-in `report.html` is
-  only a template. Keep the latest HTML and `.refresh.js` together for automatic
-  updates. The HTML still displays its saved results without the companion file.
-  The renderer needs Python 3.9+ and uses no external assets.
-- **Loop-friendly.** Under `/loop`, report and stop; the next iteration re-fetches
-  fresh state. Nothing is cached between runs.
-- **Nothing is left behind.** Each review removes its worktree and its
-  `refs/review-queue/pr-<N>` ref on exit, including on failure or timeout. If a
-  run is killed hard, `git -C <clone> worktree prune` and
-  `git -C <clone> for-each-ref refs/review-queue/` will show any stragglers.
-- Env overrides: `RQ_OWNER` (default `Expensify`), `RQ_CLONE_ROOT` (default
-  `~/Expensidev`), `RQ_JOBS` (concurrent reviews, default 3), `RQ_TIMEOUT`
-  (per-review seconds, default 1200), `RQ_CLASSIFY_MODEL` (default `haiku`),
-  `RQ_CI_IGNORE` (regex of review-gate check names to not count as CI failure).
+Review sessions use a deny-by-default permission set with source inspection,
+read-only Git/GitHub commands, head/tail/wc helpers, and skills allowed. Every
+permitted shell command gets an RTK counterpart automatically. Captured OpenCode
+shell output is readable without exposing other OpenCode data directories.
+Reviewers use Read with offset/limit instead of sed or temporary files. Edits, arbitrary shell,
+subagents, and MCP mutations are denied. Unattended permission requests are
+rejected, never auto-approved. These are tool restrictions, not an OS sandbox.
 
 ## Verification
 
-Run the report and review-driver regression tests with Python's standard library:
+All automated reviews in these tests are stubs; no paid model requests or real
+PRs are used:
 
-```bash
-PYTHONDONTWRITEBYTECODE=1 python3 <skill-dir>/scripts/test-report.py
+```sh
+node --test <skill-dir>/scripts/dashboard/test-dashboard.mjs
+python3 -B <skill-dir>/scripts/test-report.py
+node <skill-dir>/scripts/dashboard/test-browser.mjs /path/to/playwright/index.mjs /existing/private/temp
+node <skill-dir>/scripts/test-report-browser.mjs /path/to/playwright/index.mjs /existing/private/temp
 ```
 
-The driver tests stub Git and Claude. They check the default command, skill
-selection across a batch, read-only prompts, invalid names,
-and review failures without running paid AI reviews or fetching real PRs.
-
-The browser test needs an installed Playwright module and an existing temporary parent:
-
-```bash
-node <skill-dir>/scripts/test-report-browser.mjs /path/to/playwright/index.mjs /existing/temp/directory
-```
-
-It checks the update time, per-PR grouping, safe full-review rendering, commit links, filtering,
-collapsing, saved checkboxes and collapsed cards, automatic updates in an existing tab,
-and resetting progress when a review changes.
+See [README.md](README.md) for terminal use and troubleshooting.

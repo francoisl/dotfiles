@@ -103,5 +103,9 @@
         "oauth": {}
       }
     }
+  },
+  // V2 turns todos off by default. This brings back V1's todowrite tool.
+  "experimental": {
+    "todo": true
   }
 }

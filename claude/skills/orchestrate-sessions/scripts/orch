@@ -1,0 +1,524 @@
+#!/usr/bin/env bash
+# Launch and track top-level OpenCode sessions on behalf of an orchestrator
+# session. Run "orch help" for usage.
+#
+# The orchestrator is $OPENCODE_SESSION_ID unless ORCH_ID is set. Tracked
+# session IDs and the last state the orchestrator saw live in
+# ${XDG_STATE_HOME:-~/.local/state}/orchestrate-sessions/<orchestrator ID>/.
+
+set -uo pipefail
+
+ORCH_ID="${ORCH_ID:-${OPENCODE_SESSION_ID:-}}"
+STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/orchestrate-sessions"
+TAB_PREFIX="${ORCH_TAB_PREFIX-[orch] }"
+
+usage() {
+    cat <<'EOF'
+Usage: orch <command> [arguments]
+
+Commands:
+  launch --title <title> [--auto] [--label <label>] [--no-open] [--dir <directory>]
+         [--agent <id>] [--model <provider/model[#variant]>]
+                            Create a session and send it the task prompt read from stdin. The
+                            session starts in the orchestrator's directory unless --dir is set.
+                            --auto works like "opencode --auto": the session approves every
+                            permission request that its rules don't deny. Inside herdr, the
+                            session also opens in a new background tab named "[orch] <label>",
+                            unless --no-open is set. ORCH_TAB_PREFIX changes the prefix.
+  open <session> [--label <label>] [--auto]
+                            Open a session in a new background herdr tab.
+  send [--queue] <session>  Send a follow-up prompt read from stdin. By default the prompt
+                            steers a running session; --queue waits for the current run to end.
+  status                    Show every tracked session and record this state as seen.
+  watch [--interval <seconds>] [--max-minutes <minutes>]
+                            Wait until a tracked session finishes, asks a question, requests a
+                            permission, or is archived or deleted. Run it in the background.
+  result <session>          Print the final message of the session's latest run.
+  permit <session> <requestID> <once|always|reject> [message]
+                            Reply to a pending permission request.
+  answer <session> <formID> <answer-json>
+                            Answer a pending question, for example '{"q0":"Yes"}'.
+  stop <session>            Interrupt a running session.
+  adopt <session>           Start tracking an existing session.
+  forget <session>          Stop tracking a session. The session itself is unchanged.
+EOF
+}
+
+die() {
+    echo "orch: $*" >&2
+    exit 1
+}
+
+# Prints the response body and fails on non-2xx responses.
+api() {
+    opencode api "$@" 2>/dev/null
+}
+
+check_session_id() {
+    [[ "$1" =~ ^ses_[A-Za-z0-9]+$ ]] || die "invalid session ID: $1"
+}
+
+require_orchestrator() {
+    [ -n "$ORCH_ID" ] || die "OPENCODE_SESSION_ID is empty. Run inside an OpenCode session or set ORCH_ID."
+    check_session_id "$ORCH_ID"
+    STATE_DIR="$STATE_ROOT/$ORCH_ID"
+    SESSIONS="$STATE_DIR/sessions"
+    BASELINE="$STATE_DIR/baseline.json"
+    PIDFILE="$STATE_DIR/watch.pid"
+    mkdir -p "$STATE_DIR" || die "could not create $STATE_DIR"
+    touch "$SESSIONS"
+}
+
+is_tracked() {
+    awk -v id="$1" '$0 == id { found = 1 } END { exit !found }' "$SESSIONS"
+}
+
+read_prompt() {
+    local text
+    text=$(cat)
+    [ -n "$text" ] || die "the prompt is read from stdin, and stdin was empty"
+    printf '%s' "$text"
+}
+
+send_prompt() {
+    local sid="$1" text="$2" delivery="$3" body response
+    body=$(jq -nc --arg text "$text" --arg delivery "$delivery" \
+        '{text: $text} + (if $delivery != "" then {delivery: $delivery} else {} end)')
+    response=$(api post "/api/session/$sid/prompt" --data "$body") || {
+        echo "$response" >&2
+        return 1
+    }
+}
+
+SNAPSHOT_JQ='
+($info.data // null) as $s
+| if $s == null then
+    {id: $id, state: "deleted", title: null, directory: null, agent: null, outcome: null,
+     idleAt: null, cost: 0, permissions: [], forms: []}
+  else
+    {
+      id: $id,
+      title: ($s.title // ""),
+      directory: $s.location.directory,
+      agent: ($s.agent // null),
+      outcome: ($s.outcome // null),
+      idleAt: ($s.time.idle // null),
+      cost: ($s.cost // 0),
+      permissions: [$perms.data[] | {id, action, resources}],
+      forms: [$forms.data[] | {id, title, fields: [.fields[] | {
+        key, title, description,
+        options: [(.options // [])[] | .value],
+        multiple: (.type == "multiselect"),
+        custom: (.custom // false)
+      }]}]
+    }
+    | .state = (
+        if $s.time.archived then "archived"
+        elif (.permissions | length) > 0 or (.forms | length) > 0 then "needs-input"
+        elif $active.data[$id] or (($s.time.busy // 0) > ($s.time.idle // 0)) then "running"
+        else "idle" end)
+  end
+'
+
+# Prints a JSON array with the current state of every tracked session.
+snapshot() {
+    local active id info perms forms out
+    active=$(api get /api/session/active) || return 1
+    out=$(mktemp "${TMPDIR:-/tmp}/orch.XXXXXX") || return 1
+    while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        if info=$(api get "/api/session/$id"); then
+            perms=$(api get "/api/session/$id/permission") || { rm -f "$out"; return 1; }
+            forms=$(api get "/api/session/$id/form") || { rm -f "$out"; return 1; }
+        elif printf '%s' "$info" | jq -e '._tag == "SessionNotFoundError"' >/dev/null 2>&1; then
+            info='null'
+            perms='{"data":[]}'
+            forms='{"data":[]}'
+        else
+            rm -f "$out"
+            return 1
+        fi
+        jq -nc --arg id "$id" --argjson info "$info" --argjson active "$active" \
+            --argjson perms "$perms" --argjson forms "$forms" "$SNAPSHOT_JQ" >>"$out" || {
+            rm -f "$out"
+            return 1
+        }
+    done <"$SESSIONS"
+    jq -sc '.' "$out"
+    rm -f "$out"
+}
+
+RENDER_JQ='
+def state_label: if .state == "idle" then "idle, " + (.outcome // "not started") else .state end;
+if length == 0 then "No tracked sessions."
+else
+  .[] | (
+    "\(.id)  [\(state_label)]  \(.title // "")",
+    (if .state != "deleted" then
+      "    dir: \(.directory)  agent: \(.agent // "default")  cost: $\(.cost * 100 | round / 100)"
+     else empty end),
+    (.permissions[] | "    permission \(.id): \(.action) \(.resources | join(", "))"),
+    (.forms[] as $f | $f.fields[] |
+      "    question \($f.id), key \(.key): \(.description // .title // "")"
+      + (if (.options | length) > 0 then "  options: \(.options | join(" | "))" else "" end)
+      + (if .multiple then "  (several allowed)" else "" end)
+      + (if .custom then "  (free-form answer allowed)" else "" end))
+  )
+end
+'
+
+render() {
+    jq -r "$RENDER_JQ" <<<"$1"
+}
+
+CHANGES_JQ='
+($base | map({key: .id, value: .}) | from_entries) as $b
+| $cur[]
+| . as $c
+| ($b[$c.id] // {state: null, idleAt: null, permissions: [], forms: []}) as $o
+| (
+    (if $c.state == "idle" and $c.idleAt != $o.idleAt
+     then "\($c.id) finished (\($c.outcome // "unknown")): \($c.title)" else empty end),
+    (if ($c.state == "deleted" or $c.state == "archived") and $c.state != $o.state
+     then "\($c.id) was \($c.state): \($c.title // "")" else empty end),
+    ($c.permissions[] | select(.id as $i | any($o.permissions[]; .id == $i) | not)
+     | "\($c.id) requests permission \(.id): \(.action) \(.resources | join(", "))"),
+    ($c.forms[] | select(.id as $i | any($o.forms[]; .id == $i) | not)
+     | "\($c.id) asks a question \(.id): \(.title)")
+  )
+'
+
+# Prints the agent's permission rules with every "ask" turned into "allow",
+# after a leading allow-all rule. Rules that deny keep their place, so the
+# session approves what would ask and still blocks what is denied.
+auto_permissions() {
+    local agent="$1" dir="$2" location rules
+    location="location%5Bdirectory%5D=$(jq -rn --arg d "$dir" '$d | @uri')"
+    rules=$(api get "/api/agent/$(jq -rn --arg a "$agent" '$a | @uri')?$location" |
+        jq -c '.data.permissions // empty') || return 1
+    [ -n "$rules" ] || return 1
+    jq -c '[{action: "*", resource: "*", effect: "allow"}]
+        + [.[] | if .effect == "ask" then .effect = "allow" else . end]' <<<"$rules"
+}
+
+# Opens an OpenCode TUI attached to the session in a new background herdr tab,
+# so the session appears in herdr's agent list. Returns 2 outside herdr.
+open_in_herdr() {
+    local sid="$1" label="$2" auto="$3" dir created pane command i
+    [ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_WORKSPACE_ID:-}" ] || return 2
+    command -v herdr >/dev/null || return 2
+    dir=$(api get "/api/session/$sid" | jq -r '.data.location.directory // empty')
+    [ -n "$dir" ] || return 1
+    case "$label" in
+        "$TAB_PREFIX"*) ;;
+        *) label="$TAB_PREFIX$label" ;;
+    esac
+    created=$(herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "$dir" \
+        --label "$label" --no-focus 2>&1) || {
+        echo "$created" >&2
+        return 1
+    }
+    pane=$(jq -r '.result.root_pane.pane_id // empty' <<<"$created")
+    [ -n "$pane" ] || return 1
+    command="opencode -s $sid"
+    [ -z "$auto" ] || command="$command --auto"
+    herdr pane run "$pane" "$command" >/dev/null || return 1
+    for i in $(seq 1 30); do
+        if herdr pane get "$pane" 2>/dev/null | jq -e '.result.pane.agent == "opencode"' >/dev/null; then
+            echo "Opened in herdr tab \"$label\" (pane $pane)."
+            return 0
+        fi
+        sleep 1
+    done
+    echo "Created herdr tab \"$label\" (pane $pane), but herdr hasn't detected OpenCode there yet."
+}
+
+open_hint() {
+    local sid="$1" auto="$2"
+    echo "Not running inside herdr. Open the session with: opencode -s $sid${auto:+ --auto}"
+}
+
+default_agent() {
+    local dir="$1" location
+    location="location%5Bdirectory%5D=$(jq -rn --arg d "$dir" '$d | @uri')"
+    api get "/api/config?$location" |
+        jq -r '[.[]? | .info.default_agent? // empty] | last // "build"' 2>/dev/null || echo build
+}
+
+cmd_launch() {
+    local title='' dir='' agent='' model='' auto='' label='' open=1 permissions='null' prompt body created sid
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --auto) auto=1; shift ;;
+            --label) label="${2:-}"; shift 2 ;;
+            --no-open) open=''; shift ;;
+            --title) title="${2:-}"; shift 2 ;;
+            --dir) dir="${2:-}"; shift 2 ;;
+            --agent) agent="${2:-}"; shift 2 ;;
+            --model) model="${2:-}"; shift 2 ;;
+            *) die "unknown launch option: $1" ;;
+        esac
+    done
+    [ -n "$title" ] || die "launch needs --title"
+    if [ -z "$dir" ]; then
+        dir=$(api get "/api/session/$ORCH_ID" | jq -r '.data.location.directory // empty')
+        [ -n "$dir" ] || die "could not read the orchestrator's directory. Pass --dir."
+    fi
+    [ -d "$dir" ] || die "directory not found: $dir"
+    dir=$(cd "$dir" && pwd) || die "could not resolve $dir"
+    if [ -n "$model" ] && ! [[ "$model" =~ ^[^/]+/[^#]+(#.+)?$ ]]; then
+        die "--model must look like provider/model or provider/model#variant"
+    fi
+    prompt=$(read_prompt) || exit 1
+    if [ -n "$auto" ]; then
+        [ -n "$agent" ] || agent=$(default_agent "$dir")
+        permissions=$(auto_permissions "$agent" "$dir") ||
+            die "could not read the permission rules for agent $agent"
+    fi
+
+    body=$(jq -nc --arg title "$title" --arg dir "$dir" --arg agent "$agent" \
+        --arg model "$model" --arg orch "$ORCH_ID" --argjson permissions "$permissions" '
+        {title: $title, location: {directory: $dir}, metadata: {orchestrator: $orch}}
+        + (if $agent != "" then {agent: $agent} else {} end)
+        + (if $permissions != null then {permissions: $permissions} else {} end)
+        + (if $model != "" then {model: ($model
+            | capture("^(?<providerID>[^/]+)/(?<id>[^#]+)(#(?<variant>.+))?$")
+            | with_entries(select(.value != null)))} else {} end)')
+    created=$(api post /api/session --data "$body") || die "could not create the session: $created"
+    sid=$(jq -r '.data.id' <<<"$created")
+    check_session_id "$sid"
+    echo "$sid" >>"$SESSIONS"
+    send_prompt "$sid" "$prompt" "" || die "created $sid but could not send its task"
+    echo "Launched $sid: $title"
+    echo "Directory: $dir"
+    if [ -n "$auto" ]; then
+        echo "Permissions: auto-approve, except actions that the rules of agent $agent deny"
+    fi
+    [ -n "$open" ] || return 0
+    open_in_herdr "$sid" "${label:-$title}" "$auto"
+    case $? in
+        0) ;;
+        2) open_hint "$sid" "$auto" ;;
+        *) echo "orch: could not open $sid in herdr. $(open_hint "$sid" "$auto")" >&2 ;;
+    esac
+}
+
+cmd_open() {
+    local sid='' label='' auto='' title
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --label) label="${2:-}"; shift 2 ;;
+            --auto) auto=1; shift ;;
+            -*) die "unknown open option: $1" ;;
+            *) sid="$1"; shift ;;
+        esac
+    done
+    [ -n "$sid" ] || die "usage: orch open <session> [--label <label>] [--auto]"
+    check_session_id "$sid"
+    if [ -z "$label" ]; then
+        title=$(api get "/api/session/$sid" | jq -r '.data.title // empty')
+        label="${title:-$sid}"
+    fi
+    open_in_herdr "$sid" "$label" "$auto"
+    case $? in
+        0) ;;
+        2) open_hint "$sid" "$auto" ;;
+        *) die "could not open $sid in herdr" ;;
+    esac
+}
+
+cmd_send() {
+    local delivery='' sid prompt
+    if [ "${1:-}" = "--queue" ]; then
+        delivery=queue
+        shift
+    fi
+    sid="${1:?usage: orch send [--queue] <session>}"
+    check_session_id "$sid"
+    prompt=$(read_prompt) || exit 1
+    send_prompt "$sid" "$prompt" "$delivery" || die "could not send the prompt to $sid"
+    echo "Sent to $sid."
+}
+
+cmd_status() {
+    local cur
+    cur=$(snapshot) || die "could not read session state. Check: opencode service status"
+    printf '%s\n' "$cur" >"$BASELINE"
+    render "$cur"
+}
+
+stop_previous_watcher() {
+    local old command
+    [ -s "$PIDFILE" ] || return 0
+    old=$(cat "$PIDFILE")
+    [ "$old" != "$$" ] || return 0
+    kill -0 "$old" 2>/dev/null || return 0
+    command=$(ps -p "$old" -o command= 2>/dev/null)
+    case "$command" in
+        *"orch watch"*) kill "$old" 2>/dev/null ;;
+    esac
+}
+
+cmd_watch() {
+    local interval=15 max_minutes=180 start base cur='' changes failures=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --interval) interval="${2:-}"; shift 2 ;;
+            --max-minutes) max_minutes="${2:-}"; shift 2 ;;
+            *) die "unknown watch option: $1" ;;
+        esac
+    done
+    [[ "$interval" =~ ^[0-9]+$ ]] && [ "$interval" -gt 0 ] || die "--interval must be a positive number"
+    [[ "$max_minutes" =~ ^[0-9]+$ ]] && [ "$max_minutes" -gt 0 ] || die "--max-minutes must be a positive number"
+
+    stop_previous_watcher
+    echo "$$" >"$PIDFILE"
+    trap 'echo "Watcher stopped: a newer watcher replaced it, or it was cancelled. Nothing to do."; exit 0' TERM INT
+    trap '[ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE"' EXIT
+
+    start=$(date +%s)
+    while :; do
+        if cur=$(snapshot); then
+            failures=0
+            if [ -s "$BASELINE" ]; then
+                base=$(cat "$BASELINE")
+            else
+                base="$cur"
+                printf '%s\n' "$cur" >"$BASELINE"
+            fi
+            changes=$(jq -rn --argjson base "$base" --argjson cur "$cur" "$CHANGES_JQ")
+            if [ -n "$changes" ]; then
+                echo "Changes:"
+                printf '%s\n' "$changes" | sed 's/^/- /'
+                echo
+                echo "Status:"
+                render "$cur"
+                printf '%s\n' "$cur" >"$BASELINE"
+                exit 0
+            fi
+            if ! jq -e 'any(.[]; .state == "running" or .state == "needs-input")' <<<"$cur" >/dev/null; then
+                echo "No tracked session is running or waiting for input."
+                echo
+                render "$cur"
+                printf '%s\n' "$cur" >"$BASELINE"
+                exit 0
+            fi
+        else
+            failures=$((failures + 1))
+            if [ "$failures" -ge 5 ]; then
+                echo "orch: could not read session state 5 times in a row. Check: opencode service status"
+                exit 2
+            fi
+        fi
+        if [ $(($(date +%s) - start)) -ge $((max_minutes * 60)) ]; then
+            echo "No changes in $max_minutes minutes."
+            if [ -n "$cur" ]; then
+                echo
+                render "$cur"
+            fi
+            exit 0
+        fi
+        sleep "$interval" &
+        wait $!
+    done
+}
+
+cmd_result() {
+    local sid="${1:?usage: orch result <session>}" messages active
+    check_session_id "$sid"
+    messages=$(api get "/api/session/$sid/message?order=desc&limit=200") || die "could not read messages for $sid: $messages"
+    active=$(api get /api/session/active) || die "could not read active sessions"
+    if jq -e --arg id "$sid" '.data[$id]' <<<"$active" >/dev/null; then
+        echo "($sid is still running. This is its latest message so far.)"
+        echo
+    fi
+    jq -r '
+        .data
+        | ([to_entries[] | select(.value.type == "user") | .key][0]) as $u
+        | (if $u == null then . else .[:$u] end)
+        | [.[] | select(.type == "assistant")
+               | [.content[]? | select(.type == "text") | .text] | join("\n")
+               | select(length > 0)][0]
+        // "(No assistant text in the latest run.)"
+    ' <<<"$messages"
+}
+
+cmd_permit() {
+    local sid="${1:-}" request="${2:-}" decision="${3:-}" message="${4:-}" body response
+    [ -n "$sid" ] && [ -n "$request" ] && [ -n "$decision" ] ||
+        die "usage: orch permit <session> <requestID> <once|always|reject> [message]"
+    check_session_id "$sid"
+    [[ "$request" =~ ^per_[A-Za-z0-9]+$ ]] || die "invalid permission request ID: $request"
+    case "$decision" in once | always | reject) ;; *) die "decision must be once, always, or reject" ;; esac
+    body=$(jq -nc --arg decision "$decision" --arg message "$message" \
+        '{decision: $decision} + (if $message != "" then {message: $message} else {} end)')
+    response=$(api post "/api/session/$sid/permission/$request/reply" --data "$body") ||
+        die "could not reply to $request: $response"
+    echo "Replied $decision to $request."
+}
+
+cmd_answer() {
+    local sid="${1:-}" form="${2:-}" answer="${3:-}" body response
+    [ -n "$sid" ] && [ -n "$form" ] && [ -n "$answer" ] ||
+        die "usage: orch answer <session> <formID> <answer-json>"
+    check_session_id "$sid"
+    [[ "$form" =~ ^frm_[A-Za-z0-9]+$ ]] || die "invalid form ID: $form"
+    body=$(jq -nc --argjson answer "$answer" '{answer: $answer}' 2>/dev/null) ||
+        die "the answer must be a JSON object, for example '{\"q0\":\"Yes\"}'"
+    response=$(api post "/api/session/$sid/form/$form/reply" --data "$body") ||
+        die "could not answer $form: $response"
+    echo "Answered $form."
+}
+
+cmd_stop() {
+    local sid="${1:?usage: orch stop <session>}" response
+    check_session_id "$sid"
+    response=$(api post "/api/session/$sid/interrupt") || die "could not interrupt $sid: $response"
+    echo "Interrupted $sid."
+}
+
+cmd_adopt() {
+    local sid="${1:?usage: orch adopt <session>}" info
+    check_session_id "$sid"
+    [ "$sid" != "$ORCH_ID" ] || die "the orchestrator cannot track itself"
+    info=$(api get "/api/session/$sid") || die "session not found: $sid"
+    if is_tracked "$sid"; then
+        echo "Already tracking $sid."
+        return
+    fi
+    echo "$sid" >>"$SESSIONS"
+    echo "Tracking $sid: $(jq -r '.data.title // ""' <<<"$info")"
+}
+
+cmd_forget() {
+    local sid="${1:?usage: orch forget <session>}" tmp
+    check_session_id "$sid"
+    tmp=$(mktemp "${TMPDIR:-/tmp}/orch.XXXXXX") || die "could not create a temporary file"
+    awk -v id="$sid" '$0 != id' "$SESSIONS" >"$tmp" && mv "$tmp" "$SESSIONS"
+    echo "Stopped tracking $sid."
+}
+
+command="${1:-help}"
+[ $# -gt 0 ] && shift
+case "$command" in
+    help | -h | --help) usage; exit 0 ;;
+esac
+
+command -v jq >/dev/null || die "jq is required"
+command -v opencode >/dev/null || die "the opencode CLI is required"
+require_orchestrator
+
+case "$command" in
+    launch) cmd_launch "$@" ;;
+    open) cmd_open "$@" ;;
+    send) cmd_send "$@" ;;
+    status) cmd_status ;;
+    watch) cmd_watch "$@" ;;
+    result) cmd_result "$@" ;;
+    permit) cmd_permit "$@" ;;
+    answer) cmd_answer "$@" ;;
+    stop) cmd_stop "$@" ;;
+    adopt) cmd_adopt "$@" ;;
+    forget) cmd_forget "$@" ;;
+    *) usage >&2; exit 1 ;;
+esac

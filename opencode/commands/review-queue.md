@@ -1,7 +1,8 @@
 ---
-description: Review your PR queue and open a browser summary grouped by PR
+description: Open your interactive PR review dashboard
 ---
 
 Load the `review-queue` skill and follow it with these arguments: $ARGUMENTS
-Use its browser report as the main output. Keep the terminal summary short.
-If asked to open the last report, open the saved HTML without running new reviews.
+Use its local dashboard as the main output. Relay the printed URL and keep the terminal summary short.
+If asked to open saved results, start/reuse the dashboard with --no-fetch.
+Use the legacy batch workflow only when explicitly requested or given individual PR URLs.

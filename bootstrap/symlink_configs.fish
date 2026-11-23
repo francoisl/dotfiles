@@ -139,6 +139,7 @@ end
 safe_symlink $DOTFILES_DIR/opencode/opencode.jsonc ~/.config/opencode/opencode.jsonc
 safe_symlink $DOTFILES_DIR/opencode/gh-api-read.md ~/.config/opencode/gh-api-read.md
 safe_symlink $DOTFILES_DIR/opencode/github-comment-preferences.md ~/.config/opencode/github-comment-preferences.md
+safe_symlink $DOTFILES_DIR/opencode/commands/audit-tests.md ~/.config/opencode/commands/audit-tests.md
 safe_symlink $DOTFILES_DIR/opencode/commands/crit.md ~/.config/opencode/commands/crit.md
 safe_symlink $DOTFILES_DIR/opencode/commands/k2-web.md ~/.config/opencode/commands/k2-web.md
 safe_symlink $DOTFILES_DIR/opencode/commands/review-queue.md ~/.config/opencode/commands/review-queue.md
@@ -151,6 +152,7 @@ safe_symlink $DOTFILES_DIR/opencode/plugins/rtk.ts ~/.config/opencode/plugins/rt
 mkdir -p ~/.local/bin
 safe_symlink $DOTFILES_DIR/misc/gh-api-get ~/.local/bin/gh-api-get
 safe_symlink $DOTFILES_DIR/misc/worktime/worktime ~/.local/bin/worktime
+safe_symlink $DOTFILES_DIR/claude/skills/review-queue/scripts/dashboard/cli.mjs ~/.local/bin/review-queue
 
 # Symlink worktime fish completions (individual file — symlinking the whole
 # completions/ dir would clobber plugin-installed completions).

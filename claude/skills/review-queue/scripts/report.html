@@ -387,6 +387,49 @@
             margin-bottom: 20px;
             padding: 14px 18px;
         }
+        .dashboard-tools {
+            background: var(--surface);
+            border: 1px solid var(--line);
+            border-radius: 14px;
+            margin-bottom: 20px;
+            padding: 18px;
+        }
+        .dashboard-settings, .dashboard-buttons {
+            align-items: end;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+        .dashboard-settings label { flex: 1; min-width: 100px; }
+        .dashboard-settings input, .dashboard-settings select {
+            background: var(--surface);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            color: var(--ink);
+            margin: 0 0 14px;
+            padding: 8px;
+            width: 100%;
+        }
+        .action-button {
+            background: var(--soft);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            color: var(--accent);
+            cursor: pointer;
+            font-size: 12px;
+            font-weight: 650;
+            padding: 8px 12px;
+        }
+        .action-button:disabled { cursor: wait; opacity: 0.55; }
+        .readiness { color: var(--muted); font-size: 12px; margin-bottom: 0; }
+        .job-error { color: var(--red); font-size: 13px; overflow-wrap: anywhere; }
+        .badge.stale, .badge.waiting { background: var(--amber-soft); color: var(--amber); }
+        .badge.failed { background: var(--red-soft); color: var(--red); }
+        .session-id { font-size: 10px; overflow-wrap: anywhere; }
+        .pr-section + .pr-section { border-top: 1px solid var(--line); margin-top: 32px; padding-top: 24px; }
+        .section-heading { align-items: baseline; display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 6px; }
+        .section-description { margin: 0 0 16px; }
+        .nav-section { color: var(--muted); font-size: 11px; font-weight: 700; margin-top: 16px; }
         footer {
             border-top: 1px solid var(--line);
             margin-top: 28px;
@@ -444,7 +487,18 @@
         </header>
         <main>
             <div class="intro"><div class="eyebrow">Read / Decide / Follow through</div><h1>Your reviews, in one place.</h1><p id="run-summary"></p></div>
-            <div class="notice">These are saved review results, not live GitHub status. “Ready to merge” means the review found no blockers.</div>
+            <div class="notice" id="results-notice">These are saved review results, not live GitHub status. “Ready to merge” means the review found no blockers.</div>
+            <section class="dashboard-tools" id="dashboard-tools" aria-label="Dashboard actions" hidden>
+                <div class="dashboard-settings">
+                    <label><span class="field-label">Reviews per fetch</span><input id="review-limit" type="number" min="0" max="100" value="6"></label>
+                    <label><span class="field-label">Depth</span><select id="review-level"><option>low</option><option selected>medium</option><option>high</option><option>max</option></select></label>
+                    <label><span class="field-label">OpenCode review skill</span><input id="review-skill" value="review" autocomplete="off"></label>
+                    <label><span class="field-label">Only queue this repository</span><input id="review-repo" placeholder="All repositories" autocomplete="off"></label>
+                </div>
+                <div class="dashboard-buttons"><button class="action-button" id="fetch-review" type="button">Fetch PRs &amp; review ready</button><button class="action-button" id="fetch-only" type="button">Fetch only</button><span class="small" id="connection" role="status">Connecting…</span></div>
+                <p class="small">The first fetch each day starts your queue. Later fetches add new PRs and move newly submitted GitHub reviews to Handled today. Your own PRs stay separate. Reviews never post to GitHub.</p>
+            </section>
+            <div class="notice" id="action-notice" role="alert" hidden></div>
             <div class="notice" id="storage-notice" role="status" hidden></div>
             <div class="summary">
                 <div class="metric"><div class="small">Handled</div><div class="value" id="handled-count">0</div><div class="small" id="handled-total"></div></div>
@@ -469,11 +523,20 @@
     <script>
         'use strict';
         let snapshot = JSON.parse(document.getElementById('snapshot').textContent);
+        const liveToken = snapshot.csrfToken;
+        const serverInstance = snapshot.serverInstance;
         const labels = {
             READY_TO_MERGE: 'Ready to merge', MINOR_NITS: 'Minor nits only', NEEDS_CHANGES: 'Needs changes',
             NEEDS_HUMAN: 'Needs your judgement', SKIPPED: 'Skipped', DEFERRED: 'Not reviewed this run', ERROR: 'Metadata fetch failed',
         };
         const reviewed = new Set(['READY_TO_MERGE', 'MINOR_NITS', 'NEEDS_CHANGES', 'NEEDS_HUMAN']);
+        if (snapshot.live) {
+            labels.READY_TO_MERGE = 'No blockers found';
+            labels.DEFERRED = 'Not reviewed';
+            labels.SKIPPED = 'Waiting';
+            labels.AUTHORED = 'Your PR';
+            document.querySelector('#status option[value="reviewed"]').textContent = 'Has a saved review';
+        }
         let storageKey = `review-queue:v1:${snapshot.batchId}`;
         let collapsedKey = `${storageKey}:collapsed`;
         const search = document.getElementById('search');
@@ -536,8 +599,41 @@
             try { localStorage.setItem(key, JSON.stringify(flags)); } catch { storageNotice(); }
         }
         function loadState() {
-            handled = loadFlags(storageKey);
+            handled = snapshot.live ? Object.fromEntries(snapshot.prs.filter(pr => pr.handled).map(pr => [pr.id, true])) : loadFlags(storageKey);
             collapsed = loadFlags(collapsedKey);
+        }
+        function actionNotice(message) {
+            const notice = document.getElementById('action-notice');
+            notice.textContent = message;
+            notice.hidden = !message;
+        }
+        async function request(route, body) {
+            const response = await fetch(route, {
+                method: 'POST', headers: {'Content-Type': 'application/json', 'X-Review-Queue-Token': liveToken},
+                body: JSON.stringify(body),
+            });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || 'The dashboard request failed.');
+            return result;
+        }
+        function dashboardSettings() {
+            return {
+                limit: Number(document.getElementById('review-limit').value),
+                level: document.getElementById('review-level').value,
+                skill: document.getElementById('review-skill').value,
+                repo: document.getElementById('review-repo').value.trim(),
+            };
+        }
+        function actionButton(text, action) {
+            const button = element('button', 'action-button', text);
+            button.type = 'button';
+            button.addEventListener('click', async () => {
+                button.disabled = true;
+                actionNotice('');
+                try { await action(); } catch (error) { actionNotice(error.message); }
+                finally { button.disabled = false; }
+            });
+            return button;
         }
         function setCollapsed(ids, value) {
             for (const id of ids) {
@@ -644,6 +740,7 @@
         }
         function card(pr, index) {
             const node = element('article', 'card');
+            if (pr.key) node.dataset.prKey = pr.key;
             node.id = `pr-${index}`;
             const top = element('div', 'card-top');
             const body = element('div', 'card-body');
@@ -656,6 +753,15 @@
             toggle.addEventListener('click', () => setCollapsed([pr.id], !collapsed[pr.id]));
             const controls = element('div', 'card-controls');
             controls.append(element('span', `badge ${pr.status}`, labels[pr.status]), toggle);
+            if (snapshot.live) {
+                if (pr.authoredByMe && pr.status !== 'AUTHORED') controls.prepend(element('span', 'badge', 'Your PR'));
+                if (pr.handled) controls.prepend(element('span', 'badge', 'Handled today'));
+                if (pr.retained) controls.prepend(element('span', 'badge waiting', "Saved from today's queue"));
+                if (pr.stale) controls.prepend(element('span', 'badge stale', 'Outdated review'));
+                if (pr.job) controls.prepend(element('span', `badge ${pr.job.state}`, pr.job.state === 'running' ? pr.job.stage : pr.job.state));
+                if (pr.draft) controls.prepend(element('span', 'badge waiting', 'Draft'));
+                if (pr.hold) controls.prepend(element('span', 'badge waiting', 'HOLD'));
+            }
             top.append(element('span', 'pr-number', `${pr.repo} · PR ${pr.number}`), controls);
             const title = element('h2');
             title.append(link(pr.title, pr.url));
@@ -664,10 +770,27 @@
             if (pr.additions != null && pr.deletions != null) meta.append(element('span', '', `+${pr.additions} / −${pr.deletions} lines`));
             else if (pr.churn != null) meta.append(element('span', '', `${pr.churn} changed lines`));
             if (pr.files != null) meta.append(element('span', '', `${pr.files} files`));
-            if (pr.ci) meta.append(element('span', '', `CI at queue capture: ${pr.ci.toLowerCase()}`));
+            if (pr.ci) meta.append(element('span', '', `${snapshot.live ? 'CI at last fetch' : 'CI at queue capture'}: ${pr.ci.toLowerCase()}`));
             if (pr.corrected) meta.append(element('span', '', 'Corrected review'));
+            if (snapshot.live && pr.myReview) meta.append(element('span', '', `Your GitHub review: ${pr.myReview.toLowerCase().replaceAll('_', ' ')}`));
+            if (snapshot.live && pr.handledAt) meta.append(element('span', '', `${pr.handledSource === 'github' ? 'Reviewed on GitHub' : 'Handled'}: ${new Date(pr.handledAt).toLocaleTimeString()}`));
+            if (snapshot.live && pr.state && pr.state !== 'OPEN') meta.append(element('span', '', pr.state.toLowerCase()));
             if (pr.reviewedAt) meta.append(element('span', '', `Result saved: ${new Date(pr.reviewedAt).toLocaleString()}`));
             node.append(top, title, meta, body);
+            if (snapshot.live) {
+                const readiness = element('p', 'readiness', pr.authoredByMe ? 'Your pull request · not included in automatic reviews.'
+                    : pr.handled ? 'Handled today · not included in automatic reviews.' : pr.reason ? `Waiting: ${pr.reason}` : 'Ready for review');
+                node.insertBefore(readiness, body);
+                if (pr.currentHead) meta.append(element('span', '', `Current: ${pr.currentHead.slice(0, 8)}`));
+                if (pr.head) meta.append(element('span', '', `Reviewed: ${pr.head.slice(0, 8)}`));
+                if (pr.job?.error) body.append(element('p', 'job-error', `Review failed: ${pr.job.error}`));
+                if (pr.job?.cleanupError) body.append(element('p', 'job-error', `Worktree cleanup needs attention: ${pr.job.cleanupError}`));
+                if (pr.reviewSyncError) body.append(element('p', 'job-error', pr.reviewSyncError));
+                if (pr.job?.sessionId) {
+                    body.append(element('p', 'small session-id', `OpenCode session: ${pr.job.sessionId}`));
+                    body.append(actionButton('Copy session command', () => navigator.clipboard.writeText(`opencode --session ${pr.job.sessionId}`)));
+                }
+            }
             body.append(element('p', 'summary-text', pr.summary));
             if (pr.findings.length) {
                 const list = element('ul', 'findings');
@@ -693,14 +816,34 @@
             checkbox.addEventListener('change', () => {
                 if (checkbox.checked) handled[pr.id] = true;
                 else delete handled[pr.id];
-                saveFlags(storageKey, handled);
+                if (snapshot.live) {
+                    request('/api/handled', {key: pr.key, id: pr.id, handled: checkbox.checked}).catch(error => {
+                        actionNotice(error.message);
+                        loadState();
+                        update();
+                    });
+                } else saveFlags(storageKey, handled);
                 update();
                 if (node.hidden) hideHandled.focus({preventScroll: true});
             });
             const links = element('div', 'meta');
+            if (snapshot.live) {
+                const busy = ['queued', 'running'].includes(pr.job?.state);
+                if (!pr.authoredByMe) {
+                    const review = actionButton(pr.reason ? 'Review anyway' : pr.report || pr.job ? 'Re-review' : 'Review', async () => {
+                        if (pr.reason && !window.confirm(`Review despite: ${pr.reason}\n\nThis starts a paid AI review.`)) return;
+                        await request('/api/settings', dashboardSettings());
+                        await request('/api/review', {key: pr.key, force: Boolean(pr.reason)});
+                    });
+                    review.classList.add('review-button');
+                    review.disabled = busy || Boolean(pr.metadataError) || pr.cloneAvailable === false || !pr.currentHead || !pr.currentBase || (pr.state && pr.state !== 'OPEN');
+                    links.append(review);
+                }
+                if (busy) links.append(actionButton('Cancel', () => request('/api/cancel', {id: pr.job.id})));
+            }
             links.append(link('Open PR ↗', pr.url));
             if (pr.reportUrl) links.append(link('Original report ↗', pr.reportUrl));
-            actions.append(label, links);
+            actions.append(snapshot.live && pr.authoredByMe ? element('span', 'small', 'Authored by you') : label, links);
             node.append(actions);
             const navigation = element('a', '', `${pr.repo} · PR ${pr.number}`);
             navigation.href = `#${node.id}`;
@@ -717,7 +860,7 @@
             for (const pr of snapshot.prs) {
                 const {node, body, toggle, toggleText, checkbox, navigation} = cards.get(pr.id);
                 const done = Boolean(handled[pr.id]);
-                count += Number(done);
+                if (!snapshot.live || !pr.authoredByMe) count += Number(done);
                 checkbox.checked = done;
                 node.classList.toggle('handled', done);
                 const folded = Boolean(collapsed[pr.id]);
@@ -725,8 +868,12 @@
                 body.hidden = folded;
                 toggle.setAttribute('aria-expanded', String(!folded));
                 toggleText.textContent = folded ? 'Expand' : 'Collapse';
-                const matchesStatus = status.value === 'all' || status.value === pr.status || (status.value === 'reviewed' && reviewed.has(pr.status));
-                const text = [pr.title, pr.repo, pr.number, pr.author, pr.summary, ...pr.findings].join(' ').toLowerCase();
+                const matchesStatus = status.value === 'all' || status.value === pr.status || (status.value === 'reviewed' && reviewed.has(pr.status))
+                    || (status.value === 'handled' && pr.handled)
+                    || (status.value === 'stale' && pr.stale) || (status.value === 'waiting' && pr.reason && !pr.authoredByMe && !pr.handled)
+                    || (status.value === 'AUTHORED' && pr.authoredByMe)
+                    || (status.value === 'active' && ['queued', 'running'].includes(pr.job?.state));
+                const text = [pr.title, pr.repo, pr.number, pr.author, pr.summary, pr.reason, pr.job?.error, ...pr.findings].join(' ').toLowerCase();
                 node.hidden = !matchesStatus || (hideHandled.checked && done) || !text.includes(query);
                 navigation.hidden = node.hidden;
                 if (!node.hidden) visible++;
@@ -734,14 +881,28 @@
             document.getElementById('handled-count').textContent = count;
             document.getElementById('visible-count').textContent = `${visible} of ${snapshot.prs.length} PRs shown`;
             document.getElementById('empty').hidden = visible !== 0;
+            for (const section of document.querySelectorAll('#cards > .pr-section')) {
+                const items = [...section.querySelectorAll('.card')];
+                const shown = items.filter(node => !node.hidden).length;
+                section.hidden = shown === 0;
+                section.querySelector('.section-count').textContent = `${shown} of ${items.length} PRs`;
+                document.querySelector(`#navigation [data-section="${section.dataset.section}"]`).hidden = section.hidden;
+            }
         }
         for (const [value, label] of Object.entries(labels)) {
             const option = element('option', '', label);
             option.value = value;
             status.append(option);
         }
+        if (snapshot.live) {
+            for (const [value, label] of [['handled', 'Handled today'], ['stale', 'Outdated reviews'], ['waiting', 'Waiting / not ready'], ['active', 'Queued / running']]) {
+                const option = element('option', '', label);
+                option.value = value;
+                status.append(option);
+            }
+        }
         function render() {
-            const countStatus = value => snapshot.prs.filter(pr => pr.status === value).length;
+            const countStatus = value => snapshot.prs.filter(pr => pr.status === value && (!snapshot.live || (!pr.stale && !pr.authoredByMe))).length;
             document.getElementById('ready-count').textContent = countStatus('READY_TO_MERGE');
             document.getElementById('changes-count').textContent = countStatus('NEEDS_CHANGES');
             document.getElementById('human-count').textContent = countStatus('NEEDS_HUMAN') + countStatus('ERROR');
@@ -752,17 +913,56 @@
             document.getElementById('run-summary').textContent = `${reviewCount} review results · ${countStatus('SKIPPED')} skipped · ${countStatus('DEFERRED')} deferred · ${countStatus('ERROR')} metadata errors`;
             const captured = snapshot.queueCapturedAt ? `Queue captured ${new Date(snapshot.queueCapturedAt).toLocaleString()}. ` : 'Historical batch; queue metadata is unavailable. ';
             document.getElementById('footer').textContent = `${captured}Batch: ${snapshot.batchName}. Handled checks and collapsed cards save locally for this batch and don't change GitHub. Changed review results start unchecked and expanded.`;
+            if (snapshot.live) {
+                const reviewPRs = snapshot.prs.filter(pr => !pr.authoredByMe);
+                const authoredPRs = snapshot.prs.filter(pr => pr.authoredByMe);
+                const done = reviewPRs.filter(pr => pr.handled).length;
+                document.getElementById('results-notice').textContent = 'GitHub status reflects your last fetch. Review findings are separate from CI and merge readiness. Outdated reviews cover an older head or base commit.';
+                document.getElementById('handled-total').textContent = `of ${reviewPRs.length} review PRs`;
+                document.getElementById('run-summary').textContent = `${reviewPRs.length - done} to review · ${done} handled today · ${authoredPRs.length} authored by you · ${reviewPRs.filter(pr => pr.eligible).length} reviewable · ${snapshot.running} running · ${snapshot.queued} queued`;
+                document.getElementById('footer').textContent = `${captured}Daily queue: ${snapshot.day}. ${snapshot.dayBaselineAt ? `First fetch ${new Date(snapshot.dayBaselineAt).toLocaleString()}. ` : 'Fetch PRs to start today’s queue. '}Handled checks reset each day; new commits or review requests reopen PRs. No actions post to GitHub.`;
+                document.getElementById('fetch-review').disabled = snapshot.syncing;
+                document.getElementById('fetch-only').disabled = snapshot.syncing;
+                if (snapshot.refreshError) actionNotice(`GitHub refresh failed. Saved PRs are unchanged. ${snapshot.refreshError}`);
+                const label = document.querySelector('#ready-count').previousElementSibling;
+                label.textContent = 'Current reviews: no blockers';
+            }
             cards.clear();
             document.getElementById('navigation').replaceChildren();
-            document.getElementById('cards').replaceChildren(...snapshot.prs.map(card));
+            const container = document.getElementById('cards');
+            container.replaceChildren();
+            if (snapshot.live) {
+                for (const [key, title, description] of [
+                    ['reviews', 'PRs you review', 'Open review requests, assignments, and PRs you have already reviewed.'],
+                    ['handled', 'Handled today', 'PRs you checked off or reviewed on GitHub since today’s first fetch. Saved here for today even if they leave the open queue.'],
+                    ['authored', 'Your pull requests', 'PRs you authored. These do not need your review and never enter the automatic review queue.'],
+                ]) {
+                    const items = snapshot.prs.map((pr, index) => ({pr, index})).filter(({pr}) => pr.section === key);
+                    if (!items.length) continue;
+                    const section = element('section', 'pr-section');
+                    section.dataset.section = key;
+                    section.setAttribute('aria-labelledby', `${key}-heading`);
+                    const heading = element('h2', 'section-heading', title);
+                    heading.id = `${key}-heading`;
+                    heading.append(element('span', 'small section-count'));
+                    section.append(heading, element('p', 'small section-description', description));
+                    const navigation = element('div', 'nav-section', title);
+                    navigation.dataset.section = key;
+                    document.getElementById('navigation').append(navigation);
+                    section.append(...items.map(({pr, index}) => card(pr, index)));
+                    container.append(section);
+                }
+            } else container.append(...snapshot.prs.map(card));
             update();
         }
         window.reviewQueueRefresh = next => {
-            if (Date.parse(next.generatedAt) <= Date.parse(snapshot.generatedAt)) return;
+            if (next.live && next.serverInstance && next.serverInstance !== serverInstance) { window.location.reload(); return; }
+            if (next.live ? next.revision === snapshot.revision : Date.parse(next.generatedAt) <= Date.parse(snapshot.generatedAt)) return;
             const openReviews = [...cards].filter(([, {node}]) => node.querySelector('details')?.open).map(([id]) => id);
             const {scrollX, scrollY} = window;
             const changedBatch = next.batchId !== snapshot.batchId;
             snapshot = next;
+            if (snapshot.live) handled = Object.fromEntries(snapshot.prs.filter(pr => pr.handled).map(pr => [pr.id, true]));
             if (changedBatch) {
                 storageKey = `review-queue:v1:${snapshot.batchId}`;
                 collapsedKey = `${storageKey}:collapsed`;
@@ -804,6 +1004,24 @@
         loadState();
         render();
         checkForUpdates();
+        if (snapshot.live) {
+            document.getElementById('dashboard-tools').hidden = false;
+            for (const [name, id] of [['limit', 'review-limit'], ['level', 'review-level'], ['skill', 'review-skill'], ['repo', 'review-repo']]) {
+                document.getElementById(id).value = snapshot.settings[name];
+            }
+            const fetchPRs = async review => {
+                actionNotice('');
+                try { await request('/api/refresh', {review, settings: dashboardSettings()}); }
+                catch (error) { actionNotice(error.message); }
+            };
+            document.getElementById('fetch-review').addEventListener('click', () => fetchPRs(true));
+            document.getElementById('fetch-only').addEventListener('click', () => fetchPRs(false));
+            const events = new EventSource('/api/events');
+            const connection = document.getElementById('connection');
+            events.addEventListener('open', () => { connection.textContent = 'Connected · updates automatically'; });
+            events.addEventListener('error', () => { connection.textContent = 'Disconnected · reconnecting…'; });
+            events.addEventListener('state', event => window.reviewQueueRefresh(JSON.parse(event.data)));
+        }
     </script>
 </body>
 </html>

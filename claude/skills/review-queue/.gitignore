@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+node_modules/
+.env
+.env.*
+*.sqlite*
+*.log
+server.json
+server.json.new
+server.lock
+queue.json
+targets.txt
+*.verdict
+*.err
+*.refresh.js
+index.html
+worktrees/

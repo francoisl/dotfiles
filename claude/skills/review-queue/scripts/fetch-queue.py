@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch the PRs awaiting my review, enrich them with metadata, and triage.
+"""Fetch PRs linked to my reviews, enrich them with metadata, and triage.
 
 Emits compact JSON on stdout with four buckets:
 
@@ -44,7 +44,8 @@ CI_IGNORE = re.compile(
 FIELDS = ",".join([
     "number", "title", "url", "additions", "deletions", "changedFiles",
     "isDraft", "mergeable", "reviewDecision", "labels", "author",
-    "headRefOid", "statusCheckRollup", "latestReviews", "updatedAt",
+    "headRefOid", "baseRefOid", "baseRefName", "statusCheckRollup",
+    "latestReviews", "reviews", "updatedAt", "state", "reviewRequests",
 ])
 
 
@@ -88,30 +89,42 @@ def ci_state(pr):
     return "PASSING", ignored
 
 
+def my_review_details(pr, me):
+    reviews = [r for r in [*(pr.get("latestReviews") or []), *(pr.get("reviews") or [])]
+               if ((r.get("author") or {}).get("login") or "").lower() == me.lower()]
+    if not reviews:
+        return {}
+    review = max(reviews, key=lambda r: r.get("submittedAt") or "")
+    submitted_at = review.get("submittedAt") or ""
+    commit = next(((r.get("commit") or {}).get("oid") for r in reviews
+                   if r.get("submittedAt") == submitted_at and (r.get("commit") or {}).get("oid")), "")
+    return {"state": (review.get("state") or "").upper(), "submittedAt": submitted_at, "commit": commit}
+
+
 def my_latest_review(pr, me):
-    for r in pr.get("latestReviews") or []:
-        if ((r.get("author") or {}).get("login") or "").lower() == me.lower():
-            return (r.get("state") or "").upper()
-    return None
+    return my_review_details(pr, me).get("state")
 
 
 def triage(pr, me):
     """Return a skip reason, or None if this PR is worth reviewing."""
+    if ((pr.get("author") or {}).get("login") or "").lower() == me.lower():
+        return "you authored this PR; no review needed"
     title = pr["title"]
     if pr.get("isDraft"):
         return "draft"
     if "[hold" in title.lower():
         return "on hold (title says [HOLD...])"
     mine = my_latest_review(pr, me)
-    if mine == "APPROVED":
+    requested_again = any((r.get("login") or "").lower() == me.lower() for r in pr.get("reviewRequests") or [])
+    if mine == "APPROVED" and not requested_again:
         return "you already approved it"
-    if mine == "CHANGES_REQUESTED":
+    if mine == "CHANGES_REQUESTED" and not requested_again:
         return "you requested changes; waiting on author"
     if (pr.get("mergeable") or "").upper() == "CONFLICTING":
         return "merge conflicts; author's turn"
     if pr["_ci"] == "FAILING":
         return "CI failing; author's turn"
-    if not os.path.isdir(os.path.join(CLONE_ROOT, pr["_repo"], ".git")):
+    if not os.path.exists(os.path.join(CLONE_ROOT, pr["_repo"], ".git")):
         return f"no local clone at {os.path.join(CLONE_ROOT, pr['_repo'])}"
     return None
 
@@ -128,6 +141,20 @@ def slim(pr, extra=None):
         "files": pr.get("changedFiles", 0),
         "ci": pr["_ci"],
         "url": pr["url"],
+        "head": pr.get("headRefOid", ""),
+        "base": pr.get("baseRefOid", ""),
+        "baseRef": pr.get("baseRefName", ""),
+        "draft": bool(pr.get("isDraft")),
+        "hold": "[hold" in pr["title"].lower(),
+        "mergeable": pr.get("mergeable", "UNKNOWN"),
+        "state": pr.get("state", "OPEN"),
+        "updatedAt": pr.get("updatedAt", ""),
+        "cloneAvailable": os.path.exists(os.path.join(CLONE_ROOT, pr["_repo"], ".git")),
+        "myReview": pr.get("_my_review") or "",
+        "myReviewAt": (pr.get("_my_review_details") or {}).get("submittedAt", ""),
+        "myReviewCommit": (pr.get("_my_review_details") or {}).get("commit", ""),
+        "reviewRequested": bool(pr.get("_review_requested")),
+        "reviewSyncError": pr.get("_review_sync_error", ""),
     }
     if pr["_ci_ignored"]:
         # Surfaced rather than hidden: these are review gates we deliberately
@@ -138,6 +165,27 @@ def slim(pr, extra=None):
     return out
 
 
+def all_requested_urls(me, include_assigned=False):
+    """Keep past reviews and authored PRs visible, without publishing partial searches."""
+    urls = set()
+    qualifiers = [f"review-requested:{me}"]
+    if include_assigned:
+        # GitHub removes a review request once the reviewer responds. Keep that
+        # relationship through review history; authored PRs get their own section.
+        qualifiers.extend([f"reviewed-by:{me}", f"assignee:{me}", f"author:{me}"])
+    for qualifier in qualifiers:
+        result = gh(["api", "--method", "GET", "--paginate", "--slurp", "search/issues",
+                     "-f", f"q=is:pr is:open org:{OWNER} {qualifier}", "-f", "per_page=100"])
+        if result.returncode:
+            die(f"GitHub search failed: {result.stderr.strip()}")
+        pages = json.loads(result.stdout)
+        if any(page.get("incomplete_results") or page.get("total_count", 0) > 1000 for page in pages):
+            die("GitHub returned an incomplete search (or more than 1,000 PRs). The saved queue is unchanged.")
+        for page in pages:
+            urls.update(item["html_url"] for item in page.get("items", []) if "pull_request" in item)
+    return sorted(urls)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=6,
@@ -146,6 +194,9 @@ def main():
                     help="only consider PRs in this repo (name, not owner/name)")
     ap.add_argument("--output", type=Path, default=None,
                     help="also save queue metadata for the browser report")
+    ap.add_argument("--include-assigned", action="store_true",
+                    help="fetch the full dashboard: requests, past reviews, assignments, and authored PRs")
+    ap.add_argument("--pr-url", help="refresh one known PR without rebuilding the assigned queue")
     args = ap.parse_args()
 
     who = gh(["api", "user", "--jq", ".login"])
@@ -153,11 +204,16 @@ def main():
         die(f"gh api user failed: {who.stderr.strip()}")
     me = who.stdout.strip()
 
-    search = gh(["search", "prs", "--state=open", "--review-requested=@me",
-                 f"--owner={OWNER}", "--json", "url", "--limit", "100"])
-    if search.returncode:
-        die(f"gh search prs failed: {search.stderr.strip()}")
-    urls = [x["url"] for x in json.loads(search.stdout or "[]")]
+    if args.pr_url:
+        urls = [args.pr_url]
+    elif args.include_assigned:
+        urls = all_requested_urls(me, include_assigned=True)
+    else:
+        search = gh(["search", "prs", "--state=open", "--review-requested=@me",
+                     f"--owner={OWNER}", "--json", "url", "--limit", "100"])
+        if search.returncode:
+            die(f"gh search prs failed: {search.stderr.strip()}")
+        urls = [x["url"] for x in json.loads(search.stdout or "[]")]
 
     def fetch(url):
         p = gh(["pr", "view", url, "--json", FIELDS])
@@ -168,6 +224,23 @@ def main():
         pr["_repo"] = url.split("/")[4]
         pr["_churn"] = pr.get("additions", 0) + pr.get("deletions", 0)
         pr["_ci"], pr["_ci_ignored"] = ci_state(pr)
+        details = my_review_details(pr, me)
+        # latestReviews omits commit IDs. Usually reviews supplies the commit;
+        # paginate REST only when the latest review is outside that connection.
+        if details.get("submittedAt") and not details.get("commit") and details.get("state") in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED"):
+            response = gh(["api", "--paginate", "--slurp", f"repos/{OWNER}/{pr['_repo']}/pulls/{pr['number']}/reviews?per_page=100"])
+            if response.returncode:
+                pr["_review_sync_error"] = "Could not verify the commit covered by your GitHub review. Fetch again to retry."
+            else:
+                pr["reviews"] = [
+                    {"author": r.get("user"), "state": r.get("state"), "submittedAt": r.get("submitted_at"),
+                     "commit": {"oid": r.get("commit_id")}}
+                    for page in json.loads(response.stdout) for r in page
+                ]
+                details = my_review_details(pr, me)
+        pr["_my_review_details"] = details
+        pr["_my_review"] = details.get("state")
+        pr["_review_requested"] = any((r.get("login") or "").lower() == me.lower() for r in pr.get("reviewRequests") or [])
         return pr
 
     with ThreadPoolExecutor(max_workers=8) as ex:

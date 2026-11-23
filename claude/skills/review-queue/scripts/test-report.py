@@ -205,6 +205,128 @@ class ReportTest(unittest.TestCase):
         self.assertTrue(all(pr['status'] == 'NEEDS_HUMAN' for pr in prs))
         self.assertTrue(all('No local clone' in pr['summary'] for pr in prs))
 
+    def test_dashboard_search_paginates_and_deduplicates_all_review_and_authored_searches(self):
+        from subprocess import CompletedProcess
+        calls = []
+
+        def fake_gh(args, **_):
+            calls.append(args)
+            items = [{'html_url': metadata(1)['url'], 'pull_request': {}}]
+            for qualifier, number in [('reviewed-by', 2), ('assignee', 3), ('author', 4)]:
+                if f'{qualifier}:example-user' in ' '.join(args):
+                    items.append({'html_url': metadata(number)['url'], 'pull_request': {}})
+            pages = [{'total_count': len(items), 'items': items[:1]}, {'total_count': len(items), 'items': items[1:]}]
+            return CompletedProcess(args, 0, json.dumps(pages), '')
+
+        with patch.object(fetcher, 'gh', side_effect=fake_gh):
+            urls = fetcher.all_requested_urls('example-user', include_assigned=True)
+        self.assertEqual(urls, [metadata(number)['url'] for number in range(1, 5)])
+        self.assertTrue(all('--paginate' in call and '--slurp' in call for call in calls))
+        self.assertTrue(all('is:pr is:open' in ' '.join(call) for call in calls))
+        self.assertEqual(len(calls), 4)
+
+    def test_dashboard_keeps_completed_github_reviews_and_authored_prs_visible(self):
+        from subprocess import CompletedProcess
+        output = self.directory / 'queue.json'
+
+        def fake_gh(args, **_):
+            if args[:2] == ['api', 'user']:
+                payload = 'example-user'
+            elif 'search/issues' in args:
+                numbers = [1, 3] if 'reviewed-by:example-user' in ' '.join(args) else [2] if 'author:example-user' in ' '.join(args) else []
+                payload = json.dumps([{'total_count': len(numbers), 'items': [
+                    {'html_url': metadata(number)['url'], 'pull_request': {}} for number in numbers
+                ]}])
+            else:
+                number = int(args[2].rsplit('/', 1)[-1])
+                payload = json.dumps({
+                    'number': number, 'title': f'Example change {number}', 'url': metadata(number)['url'],
+                    'author': {'login': 'EXAMPLE-USER' if number == 2 else 'other-author'},
+                    'reviewRequests': [], 'latestReviews': [] if number == 2 else [
+                        {'author': {'login': 'example-user'}, 'state': 'APPROVED' if number == 3 else 'COMMENTED',
+                         'submittedAt': '2026-01-01T12:00:00Z'},
+                    ],
+                    'reviews': [] if number == 2 else [
+                        {'author': {'login': 'example-user'}, 'state': 'APPROVED' if number == 3 else 'COMMENTED',
+                         'submittedAt': '2026-01-01T12:00:00Z', 'commit': {'oid': 'a' * 40}},
+                    ],
+                })
+            return CompletedProcess(args, 0, payload, '')
+
+        with patch.object(fetcher, 'gh', side_effect=fake_gh), patch.object(fetcher.os.path, 'exists', return_value=True):
+            with patch('sys.argv', ['fetch-queue.py', '--include-assigned', '--output', str(output)]), patch('builtins.print'):
+                fetcher.main()
+        queue = json.loads(output.read_text(encoding='utf-8'))
+        self.assertEqual(queue['total_awaiting_review'], 3)
+        self.assertEqual(queue['review'][0]['number'], 1)
+        self.assertEqual(queue['review'][0]['myReview'], 'COMMENTED')
+        self.assertEqual(queue['review'][0]['myReviewAt'], '2026-01-01T12:00:00Z')
+        self.assertEqual(queue['review'][0]['myReviewCommit'], 'a' * 40)
+        skipped = {item['number']: item for item in queue['skipped']}
+        self.assertIn('you authored this PR', skipped[2]['reason'])
+        self.assertEqual(skipped[3]['reason'], 'you already approved it')
+        self.assertEqual(skipped[3]['myReview'], 'APPROVED')
+
+    def test_review_commit_must_belong_to_the_latest_submitted_review(self):
+        latest = {'author': {'login': 'example-user'}, 'state': 'COMMENTED', 'submittedAt': '2026-01-02T12:00:00Z'}
+        older = {'author': {'login': 'example-user'}, 'state': 'APPROVED',
+                 'submittedAt': '2026-01-01T12:00:00Z', 'commit': {'oid': 'b' * 40}}
+        raw = {'latestReviews': [latest], 'reviews': [older]}
+        self.assertEqual(fetcher.my_review_details(raw, 'EXAMPLE-USER')['commit'], '')
+        raw['reviews'].append(dict(latest, commit={'oid': 'a' * 40}))
+        details = fetcher.my_review_details(raw, 'example-user')
+        self.assertEqual(details['state'], 'COMMENTED')
+        self.assertEqual(details['submittedAt'], latest['submittedAt'])
+        self.assertEqual(details['commit'], 'a' * 40)
+
+    def test_missing_review_commit_is_paginated_or_left_unhandled_on_api_failure(self):
+        from subprocess import CompletedProcess
+        for failure in (False, True):
+            calls = []
+            output = self.directory / 'queue.json'
+
+            def fake_gh(args, **_):
+                calls.append(args)
+                if args[:2] == ['api', 'user']:
+                    payload = 'example-user'
+                elif args[:2] == ['pr', 'view']:
+                    payload = json.dumps({
+                        'number': 1, 'title': 'Example change', 'url': metadata(1)['url'],
+                        'author': {'login': 'other-author'}, 'latestReviews': [{
+                            'author': {'login': 'example-user'}, 'state': 'COMMENTED', 'submittedAt': '2026-01-02T12:00:00Z',
+                        }],
+                    })
+                else:
+                    if failure:
+                        return CompletedProcess(args, 1, '', 'Offline')
+                    payload = json.dumps([[{'user': {'login': 'example-user'}, 'state': 'COMMENTED',
+                                           'submitted_at': '2026-01-02T12:00:00Z', 'commit_id': 'a' * 40}]])
+                return CompletedProcess(args, 0, payload, '')
+
+            with self.subTest(failure=failure), patch.object(fetcher, 'gh', side_effect=fake_gh):
+                with patch.object(fetcher.os.path, 'exists', return_value=True), patch('builtins.print'):
+                    with patch('sys.argv', ['fetch-queue.py', '--pr-url', metadata(1)['url'], '--output', str(output)]):
+                        fetcher.main()
+            item = json.loads(output.read_text(encoding='utf-8'))['review'][0]
+            self.assertEqual(item['myReviewCommit'], '' if failure else 'a' * 40)
+            self.assertEqual(bool(item['reviewSyncError']), failure)
+            self.assertTrue(any('--paginate' in call and '--slurp' in call for call in calls))
+
+    def test_incomplete_dashboard_search_fails_instead_of_publishing_a_partial_queue(self):
+        from subprocess import CompletedProcess
+        for page in [{'total_count': 1001}, {'total_count': 1, 'incomplete_results': True}]:
+            with patch.object(fetcher, 'gh', return_value=CompletedProcess([], 0, json.dumps([page]), '')):
+                with self.assertRaises(SystemExit), patch('sys.stderr'):
+                    fetcher.all_requested_urls('example-user')
+
+    def test_new_review_request_is_not_skipped_because_of_an_old_approval(self):
+        raw = {'title': 'Example change', '_repo': 'ExampleRepo', '_ci': 'PASSING',
+               'latestReviews': [{'author': {'login': 'example-user'}, 'state': 'APPROVED'}]}
+        with patch.object(fetcher.os.path, 'exists', return_value=True):
+            self.assertEqual(fetcher.triage(raw, 'example-user'), 'you already approved it')
+            raw['reviewRequests'] = [{'login': 'example-user'}]
+            self.assertIsNone(fetcher.triage(raw, 'example-user'))
+
 
 class ReviewDriverTest(unittest.TestCase):
     def setUp(self):
