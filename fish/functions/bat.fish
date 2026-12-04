@@ -1,3 +1,3 @@
-function bat --description 'alias bat=bat --pager=never --number'
- command bat --pager=never --number $argv; 
+function bat --description 'alias bat=bat --no-paging --number'
+ command bat --no-paging --number $argv; 
 end
