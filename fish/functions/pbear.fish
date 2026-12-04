@@ -1,4 +1,4 @@
-function pbear --description "Wait for Codex to review a PR, then request a review from the PullerBear team (or another handle) if Codex left no comments"
+function pbear --description "Wait for Codex to review a PR, then request a review from the PullerBear team (or another handle) if Codex left no unanswered comments"
     if test (count $argv) -lt 1; or test (count $argv) -gt 2
         echo "Usage: pbear <PR number or URL> [gh_handle]" >&2
         return 1
@@ -55,21 +55,31 @@ function pbear --description "Wait for Codex to review a PR, then request a revi
         sleep $interval
     end
 
-    set -l reviews (gh api "repos/$repo/pulls/$number/reviews" --paginate --jq ".[] | select($is_codex) | .id")
-    or return 1
-    set -l inline_comments (gh api "repos/$repo/pulls/$number/comments" --paginate --jq ".[] | select($is_codex) | .id")
+    set -l threads_query 'query($url: URI!, $endCursor: String) {
+        resource(url: $url) {
+            ... on PullRequest {
+                reviewThreads(first: 100, after: $endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { id isResolved comments(last: 1) { nodes { author { login } } } }
+                }
+            }
+        }
+    }'
+    # Prints the ID of each unresolved review thread where Codex wrote the latest comment.
+    # Unlike the REST API, GraphQL reports the Codex login without the "[bot]" suffix.
+    set -l unanswered_threads (gh api graphql --paginate -f query=$threads_query -f url=$url --jq '.data.resource.reviewThreads.nodes[] | select((.isResolved | not) and .comments.nodes[0].author.login == "chatgpt-codex-connector") | .id')
     or return 1
     set -l other_comments (gh api "repos/$repo/issues/$number/comments" --paginate --jq ".[] | select($is_codex and ($is_summary | not)) | .id")
     or return 1
 
-    if set -q reviews[1]; or set -q inline_comments[1]; or set -q other_comments[1]
-        echo "💬 Codex left feedback on PR #$number (reviews: "(count $reviews)", inline comments: "(count $inline_comments)", other comments: "(count $other_comments)"), so no review was requested."
+    if set -q unanswered_threads[1]; or set -q other_comments[1]
+        echo "💬 Codex left feedback on PR #$number (unanswered inline comments: "(count $unanswered_threads)", other comments: "(count $other_comments)"), so no review was requested."
         echo $url
         _fl_notify "PR #$number" "Codex left comments 💬"
         return 1
     end
 
-    echo "✅ Codex finished reviewing PR #$number with no comments. Requesting a review from @$reviewer..."
+    echo "✅ Codex finished reviewing PR #$number and has no unanswered comments. Requesting a review from @$reviewer..."
     if not gh pr edit $url --add-reviewer $reviewer
         _fl_notify "PR #$number" "Couldn't request a review from @$reviewer ❌"
         return 1
