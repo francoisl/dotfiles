@@ -89,6 +89,9 @@ safe_symlink $DOTFILES_DIR/starship/starship.toml ~/.config/starship.toml
 safe_symlink $DOTFILES_DIR/fish/config.fish ~/.config/fish/config.fish
 safe_symlink $DOTFILES_DIR/fish/fish_plugins ~/.config/fish/fish_plugins
 safe_symlink $DOTFILES_DIR/fish/functions ~/.config/fish/functions
+if not test -L ~/.config/fish/functions
+    safe_symlink $DOTFILES_DIR/fish/functions/git-worktree-handoff.fish ~/.config/fish/functions/git-worktree-handoff.fish
+end
 safe_symlink $DOTFILES_DIR/fish/conf.d ~/.config/fish/conf.d
 
 # Symlink Neovim config
@@ -154,10 +157,11 @@ safe_symlink $DOTFILES_DIR/misc/gh-api-get ~/.local/bin/gh-api-get
 safe_symlink $DOTFILES_DIR/misc/worktime/worktime ~/.local/bin/worktime
 safe_symlink $DOTFILES_DIR/claude/skills/review-queue/scripts/dashboard/cli.mjs ~/.local/bin/review-queue
 
-# Symlink worktime fish completions (individual file — symlinking the whole
+# Symlink Fish completions individually (symlinking the whole
 # completions/ dir would clobber plugin-installed completions).
 mkdir -p ~/.config/fish/completions
 safe_symlink $DOTFILES_DIR/fish/completions/worktime.fish ~/.config/fish/completions/worktime.fish
+safe_symlink $DOTFILES_DIR/fish/completions/git-worktree-handoff.fish ~/.config/fish/completions/git-worktree-handoff.fish
 
 # Set up worktime log directory and cron job. tick.sh only logs a timestamp
 # when the user has interacted with the machine in the past 2 minutes — without
