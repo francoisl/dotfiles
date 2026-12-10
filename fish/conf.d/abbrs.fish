@@ -72,4 +72,6 @@ abbr -a --set-cursor='%' -- title 'wezterm cli set-tab-title "%"'
 abbr -a -- gw 'git worktree'
 abbr -a -- gwl 'git worktree list'
 abbr -a -- oc opencode
+abbr -a -- oca 'opencode --auto'
 abbr -a -- h herdr
+abbr -a --position anywhere -- --a --auto
