@@ -52,6 +52,9 @@ def normalize_pr(item, owner):
         'churn': item.get('churn'), 'files': item.get('files'),
         'additions': item.get('additions'), 'deletions': item.get('deletions'),
         'ci': str(item.get('ci') or ''),
+        'state': item.get('state'), 'currentHead': item.get('head'),
+        'myReview': item.get('myReview'), 'myReviewCommit': item.get('myReviewCommit'),
+        'reviewRequested': item.get('reviewRequested'),
     }
 
 

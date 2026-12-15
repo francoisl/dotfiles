@@ -40,6 +40,7 @@ CI_IGNORE = re.compile(
                    r"peer[ _-]?review|independent[ _-]approval|codeowner"),
     re.IGNORECASE,
 )
+REVIEWER_CHECKLIST = "pr reviewer checklist"
 
 FIELDS = ",".join([
     "number", "title", "url", "additions", "deletions", "changedFiles",
@@ -71,12 +72,17 @@ def ci_state(pr):
     bad = pending = 0
     ignored = []
     for c in roll:
-        label = f"{c.get('workflowName') or ''} {c.get('name') or c.get('context') or ''}"
+        workflow = c.get("workflowName") or ""
+        name = (c.get("name") or c.get("context") or "").strip()
+        label = f"{workflow} {name}"
+        reviewer_checklist = name.lower() in (REVIEWER_CHECKLIST, f"{REVIEWER_CHECKLIST} / checklist") or (
+            workflow.lower() == REVIEWER_CHECKLIST and name.lower() == "checklist"
+        )
         state = (c.get("conclusion") or c.get("state") or "").upper()
         status = (c.get("status") or "").upper()
         failed = state in ("FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE")
-        if failed and CI_IGNORE.search(label):
-            ignored.append((c.get("name") or c.get("context") or "?").strip())
+        if failed and (reviewer_checklist or CI_IGNORE.search(label)):
+            ignored.append(name or "?")
             continue
         if failed:
             bad += 1
@@ -101,10 +107,6 @@ def my_review_details(pr, me):
     return {"state": (review.get("state") or "").upper(), "submittedAt": submitted_at, "commit": commit}
 
 
-def my_latest_review(pr, me):
-    return my_review_details(pr, me).get("state")
-
-
 def triage(pr, me):
     """Return a skip reason, or None if this PR is worth reviewing."""
     if ((pr.get("author") or {}).get("login") or "").lower() == me.lower():
@@ -114,12 +116,16 @@ def triage(pr, me):
         return "draft"
     if "[hold" in title.lower():
         return "on hold (title says [HOLD...])"
-    mine = my_latest_review(pr, me)
-    requested_again = any((r.get("login") or "").lower() == me.lower() for r in pr.get("reviewRequests") or [])
-    if mine == "APPROVED" and not requested_again:
-        return "you already approved it"
-    if mine == "CHANGES_REQUESTED" and not requested_again:
-        return "you requested changes; waiting on author"
+    review = pr["_my_review_details"]
+    if not pr["_review_requested"]:
+        if review.get("state") == "APPROVED":
+            return "you already approved it"
+        if review.get("state") == "CHANGES_REQUESTED":
+            head, reviewed_commit = pr.get("headRefOid"), review.get("commit")
+            if not head or not reviewed_commit:
+                return "could not verify whether the PR changed since you requested changes"
+            if head == reviewed_commit:
+                return "you requested changes; waiting on author"
     if (pr.get("mergeable") or "").upper() == "CONFLICTING":
         return "merge conflicts; author's turn"
     if pr["_ci"] == "FAILING":
@@ -130,6 +136,7 @@ def triage(pr, me):
 
 
 def slim(pr, extra=None):
+    review = pr["_my_review_details"]
     out = {
         "repo": pr["_repo"],
         "number": pr["number"],
@@ -150,9 +157,9 @@ def slim(pr, extra=None):
         "state": pr.get("state", "OPEN"),
         "updatedAt": pr.get("updatedAt", ""),
         "cloneAvailable": os.path.exists(os.path.join(CLONE_ROOT, pr["_repo"], ".git")),
-        "myReview": pr.get("_my_review") or "",
-        "myReviewAt": (pr.get("_my_review_details") or {}).get("submittedAt", ""),
-        "myReviewCommit": (pr.get("_my_review_details") or {}).get("commit", ""),
+        "myReview": review.get("state", ""),
+        "myReviewAt": review.get("submittedAt", ""),
+        "myReviewCommit": review.get("commit", ""),
         "reviewRequested": bool(pr.get("_review_requested")),
         "reviewSyncError": pr.get("_review_sync_error", ""),
     }
@@ -239,7 +246,6 @@ def main():
                 ]
                 details = my_review_details(pr, me)
         pr["_my_review_details"] = details
-        pr["_my_review"] = details.get("state")
         pr["_review_requested"] = any((r.get("login") or "").lower() == me.lower() for r in pr.get("reviewRequests") or [])
         return pr
 

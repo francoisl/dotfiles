@@ -90,17 +90,22 @@ try {
     assert.equal(await card(2).getByText('Draft', {exact: true}).count(), 1, 'Review eligibility must remain separate from findings');
 
     github.prs[0] = pr(1, {head: 'd'.repeat(40)});
-    github.prs.push(pr(7));
+    github.prs.push(pr(7, {
+        myReview: 'CHANGES_REQUESTED', myReviewAt: clock().toISOString(), myReviewCommit: 'a'.repeat(40),
+        reason: 'you requested changes; waiting on author',
+    }));
     await page.locator('#fetch-only').click();
     await page.waitForFunction(() => document.querySelectorAll('.card').length === 8);
     assert.equal(await card(1).getByText('Outdated review', {exact: true}).count(), 1);
+    const waitingForUpdate = card(7).getByText('Reviewed - waiting for update', {exact: true});
+    assert.equal(await waitingForUpdate.isVisible(), true);
     assert.equal(runner.calls.length, 3, 'Fetch only must not start model work');
     runner.error = 'Example provider failure';
     await card(1).getByRole('button', {name: 'Re-review', exact: true}).click();
     await card(1).getByText('Review failed: Example provider failure', {exact: true}).waitFor();
 
     await page.locator('#status').selectOption('waiting');
-    assert.equal(await page.locator('.card:visible').count(), 3);
+    assert.equal(await page.locator('.card:visible').count(), 4);
     await page.locator('#status').selectOption('all');
     await page.locator('#search').fill('Example change 7');
     assert.equal(await page.locator('.card:visible').count(), 1);
@@ -112,10 +117,13 @@ try {
     const paidCalls = runner.calls.length;
     advance(1);
     github.prs = github.prs.map(item => item.number === 6 ? {...item, myReview: 'COMMENTED', myReviewAt: clock().toISOString(), myReviewCommit: item.head} : item);
+    Object.assign(github.prs.find(item => item.number === 7), {head: 'e'.repeat(40), reason: ''});
     github.prs.push(pr(9));
     await page.locator('#fetch-only').click();
     await page.locator('.pr-section[data-section="handled"] [data-pr-key="ExampleOrg/ExampleRepo#6"]').waitFor();
     assert.equal(await card(6).locator('input[type=checkbox]').isChecked(), true);
+    assert.equal(await waitingForUpdate.count(), 0, 'The waiting label must clear after a new commit');
+    assert.equal(await card(7).getByRole('button', {name: 'Review', exact: true}).isEnabled(), true);
     assert.equal(await page.locator('#handled-count').textContent(), '1');
     assert.equal(await page.locator('.pr-section[data-section="reviews"] [data-pr-key="ExampleOrg/ExampleRepo#9"]').count(), 1);
     assert.equal(runner.calls.length, paidCalls, 'Discovering GitHub reviews must not run an AI review');

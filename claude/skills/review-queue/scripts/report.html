@@ -753,6 +753,10 @@
             toggle.addEventListener('click', () => setCollapsed([pr.id], !collapsed[pr.id]));
             const controls = element('div', 'card-controls');
             controls.append(element('span', `badge ${pr.status}`, labels[pr.status]), toggle);
+            if (pr.state === 'OPEN' && !pr.authoredByMe && !pr.metadataError && !pr.reviewRequested
+                && pr.myReview === 'CHANGES_REQUESTED' && pr.currentHead && pr.myReviewCommit === pr.currentHead) {
+                controls.prepend(element('span', 'badge waiting', 'Reviewed - waiting for update'));
+            }
             if (snapshot.live) {
                 if (pr.authoredByMe && pr.status !== 'AUTHORED') controls.prepend(element('span', 'badge', 'Your PR'));
                 if (pr.handled) controls.prepend(element('span', 'badge', 'Handled today'));

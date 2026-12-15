@@ -70,19 +70,18 @@ Prints JSON with four buckets:
 - `errors` — PRs whose metadata could not be fetched
 
 It skips, in priority order: drafts → `[HOLD` in the title → the user already
-approved or already requested changes → merge conflicts → genuinely failing code
-CI → no local clone.
+approved or requested changes and is still waiting for an update → merge
+conflicts → genuinely failing code CI → no local clone. A renewed review request
+overrides a prior approval or changes request.
 
 **Do not re-derive any of this.** The script already resolved the user's login,
 CI state, and review history. Read its output and move on.
 
 Two things worth knowing about the output:
 
-- `ci_gates_ignored` lists failing checks that gate on *"has a human reviewed
-  this yet"* rather than code health — Expensify's `Verify peer review / Check
-  independent approval` fails on **every** unreviewed PR. These are deliberately
-  not treated as CI failure; if they were, the whole queue would be skipped.
-  Don't report them as problems.
+- `ci_gates_ignored` lists failing review-process checks. This includes
+  `Verify peer review / Check independent approval` and `PR Reviewer Checklist`.
+  They don't block automatic reviews. Other CI failures still do.
 - Ranking is by churn ascending, but churn is only a cost proxy, **not** a
   difficulty proxy. A 700-line mechanical test conversion is easier to clear than
   a 120-line refactor of initialisation order. Use churn to pick what to spend

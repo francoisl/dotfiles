@@ -63,6 +63,9 @@ node <skill-dir>/scripts/dashboard/cli.mjs start --limit 3 --level high --repo E
 - **PRs you review** combines review requests, assignments, and `reviewed-by`
   searches, deduplicated. PRs remain visible after a GitHub review removes the
   active review request. Your latest GitHub review status appears on the card.
+- **Reviewed - waiting for update** marks a PR when you requested changes on
+  its current commit. A new commit or renewed review request clears the label
+  on the next fetch and lets the PR be considered again.
 - **Your pull requests** contains your authored PRs, even if they are also assigned
   to you. These have no review controls and never consume the review budget.
 - **Handled today** contains manual checkoffs and newly submitted GitHub reviews.
@@ -78,6 +81,8 @@ node <skill-dir>/scripts/dashboard/cli.mjs start --limit 3 --level high --repo E
 - **Fetch PRs & review ready** discovers new assignments and rechecks previously
   blocked PRs. It queues eligible PRs without an existing attempt for that head,
   base, skill, and depth, within the displayed budget.
+- A failure in **PR Reviewer Checklist** does not block an otherwise eligible
+  PR. Other CI failures still block automatic reviews unless already ignored.
 - **Fetch only** refreshes status and reconciles today's handled progress without
   spending model usage. Already-handled PRs are not automatically reviewed.
 - **Re-review** refreshes that PR and forces another review of its latest commit.

@@ -60,7 +60,9 @@ class ReportTest(unittest.TestCase):
         (self.directory / 'queue.json').write_text(json.dumps(queue), encoding='utf-8')
 
     def test_all_queue_buckets_and_missing_verdict_are_visible(self):
-        self.queue(review=[metadata(1), metadata(2)], skipped=[metadata(3, reason='draft')],
+        waiting = metadata(3, reason='you requested changes; waiting on author', state='OPEN',
+                           head='b' * 40, myReview='CHANGES_REQUESTED', myReviewCommit='b' * 40)
+        self.queue(review=[metadata(1), metadata(2)], skipped=[waiting],
                    deferred=[metadata(4)], errors=[{'url': metadata(5)['url'], '_error': 'Offline'}])
         verdict(self.directory, 1, status='READY_TO_MERGE')
         prs = renderer.build_snapshot(self.directory)['prs']
@@ -68,6 +70,8 @@ class ReportTest(unittest.TestCase):
             'READY_TO_MERGE', 'NEEDS_HUMAN', 'SKIPPED', 'DEFERRED', 'ERROR',
         ])
         self.assertIn('missing', prs[1]['summary'])
+        self.assertEqual(prs[2]['myReview'], 'CHANGES_REQUESTED')
+        self.assertEqual(prs[2]['myReviewCommit'], prs[2]['currentHead'])
         self.assertEqual(prs[-1]['summary'], 'Offline')
         self.assertEqual(prs[0]['head'], 'a' * 40)
 
@@ -321,11 +325,41 @@ class ReportTest(unittest.TestCase):
 
     def test_new_review_request_is_not_skipped_because_of_an_old_approval(self):
         raw = {'title': 'Example change', '_repo': 'ExampleRepo', '_ci': 'PASSING',
-               'latestReviews': [{'author': {'login': 'example-user'}, 'state': 'APPROVED'}]}
+               '_my_review_details': {'state': 'APPROVED'}, '_review_requested': False}
         with patch.object(fetcher.os.path, 'exists', return_value=True):
             self.assertEqual(fetcher.triage(raw, 'example-user'), 'you already approved it')
-            raw['reviewRequests'] = [{'login': 'example-user'}]
+            raw['_review_requested'] = True
             self.assertIsNone(fetcher.triage(raw, 'example-user'))
+
+    def test_changes_request_waits_for_new_head_or_review_request(self):
+        reviewed_commit = 'a' * 40
+        raw = {'title': 'Example change', '_repo': 'ExampleRepo', '_ci': 'PASSING',
+               '_my_review_details': {'state': 'CHANGES_REQUESTED', 'commit': reviewed_commit},
+               '_review_requested': False, 'headRefOid': reviewed_commit}
+        with patch.object(fetcher.os.path, 'exists', return_value=True):
+            self.assertEqual(fetcher.triage(raw, 'example-user'), 'you requested changes; waiting on author')
+            self.assertIsNone(fetcher.triage(dict(raw, headRefOid='b' * 40), 'example-user'))
+            self.assertIsNone(fetcher.triage(dict(raw, _review_requested=True), 'example-user'))
+            raw['_my_review_details']['commit'] = ''
+            self.assertIn('could not verify', fetcher.triage(raw, 'example-user'))
+
+    def test_reviewer_checklist_failure_does_not_block_review(self):
+        checklist = {'workflowName': 'PR Reviewer Checklist', 'name': 'checklist', 'conclusion': 'FAILURE'}
+        pending = {'name': 'Unit tests', 'status': 'IN_PROGRESS'}
+        failures = [
+            {'name': 'Unit tests', 'conclusion': 'FAILURE'},
+            dict(checklist, workflowName='Release Checklist'),
+            dict(checklist, name='Unit tests'),
+        ]
+        self.assertEqual(fetcher.ci_state({'statusCheckRollup': [checklist]}), ('PASSING', ['checklist']))
+        self.assertEqual(fetcher.ci_state({'statusCheckRollup': [checklist, pending]}), ('PENDING', ['checklist']))
+        for failure in failures:
+            with self.subTest(failure=failure):
+                self.assertEqual(fetcher.ci_state({'statusCheckRollup': [checklist, failure]}), ('FAILING', ['checklist']))
+        for context in ('PR Reviewer Checklist', 'PR Reviewer Checklist / checklist'):
+            with self.subTest(context=context):
+                self.assertEqual(fetcher.ci_state({'statusCheckRollup': [{'context': context, 'state': 'FAILURE'}]}),
+                                 ('PASSING', [context]))
 
 
 class ReviewDriverTest(unittest.TestCase):
