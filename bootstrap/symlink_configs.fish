@@ -162,6 +162,7 @@ safe_symlink $DOTFILES_DIR/claude/skills/review-queue/scripts/dashboard/cli.mjs 
 mkdir -p ~/.config/fish/completions
 safe_symlink $DOTFILES_DIR/fish/completions/worktime.fish ~/.config/fish/completions/worktime.fish
 safe_symlink $DOTFILES_DIR/fish/completions/git-worktree-handoff.fish ~/.config/fish/completions/git-worktree-handoff.fish
+safe_symlink $DOTFILES_DIR/fish/completions/pbear.fish ~/.config/fish/completions/pbear.fish
 
 # Set up worktime log directory and cron job. tick.sh only logs a timestamp
 # when the user has interacted with the machine in the past 2 minutes — without
