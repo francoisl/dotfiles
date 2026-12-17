@@ -94,6 +94,10 @@
     { "action": "slack_slack_list_*", "resource": "*", "effect": "allow" },
     { "action": "slack_slack_get_reactions", "resource": "*", "effect": "allow" }
   ],
+  // Match saltfab anywhere in the command text to cover paths, quotes, and wrappers.
+  "policies": [
+    { "action": "tool.use", "resource": "shell:*saltfab*", "effect": "deny" }
+  ],
   "plugins": ["./plugins/crit"],
   "mcp": {
     "servers": {
